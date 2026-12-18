@@ -608,3 +608,6 @@ This repo participates in the **Stellar Wave Program** on [Drips](https://drips.
 
 <!-- handsoff-issue-424 -->
 - #424: Expose a bounded status-only batch read
+
+<!-- handsoff-issue-447 -->
+- #447: Add an owner-selected expiry to a pending portfolio migration invitation
