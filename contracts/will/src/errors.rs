@@ -378,4 +378,10 @@ pub enum WillError {
     /// `refund_unconfirmed_will` or `guardian_cancel_pending_will` is recorded
     /// as a recoverable liability instead of rolling back the whole refund.
     NoDeferredOwnerRefund = 60,
+    /// A deadline-bearing instruction (such as `update_periods_with_deadline`)
+    /// was submitted after its application-level expiration timestamp (#457).
+    InstructionExpired = 61,
+    /// `update_guardians_weighted_cas` was called with an `expected_digest`
+    /// that does not match the will's current guardian configuration digest (#458).
+    GuardianConfigMismatch = 62,
 }

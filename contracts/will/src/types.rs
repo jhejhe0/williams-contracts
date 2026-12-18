@@ -711,6 +711,25 @@ pub struct WillHistoryBounds {
     pub archived: bool,
 }
 
+/// Identifies the storage namespace of a record passed to
+/// [`crate::WillContract::batch_renew_rent`].
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RentRenewalKind {
+    /// An archived will stored under `DataKey::ArchivedWill(will_id)`.
+    ArchivedWill = 0,
+    /// A live `Released` will that still holds unclaimed hashed-beneficiary reserves.
+    ReleasedReserve = 1,
+}
+
+/// A single entry in a [`crate::WillContract::batch_renew_rent`] request.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RentRenewalRequest {
+    pub will_id: u64,
+    pub kind: RentRenewalKind,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
