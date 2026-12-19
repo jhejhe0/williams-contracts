@@ -106,6 +106,8 @@ pub(crate) enum DataKey {
     OwnerDiscoveryAlias(Address),
     /// List of will ids an address is named as a beneficiary of.
     BeneficiaryWills(Address),
+    /// List of will ids an address is currently assigned as a guardian of (#443).
+    GuardianWills(Address),
     /// A guardian's vote record: stores `(timestamp, reason)` for time-weighted expiry.
     GuardianVote(u64, Address),
     /// A guardian's cancel-trigger vote record: separate namespace so release
@@ -548,10 +550,7 @@ pub const MAX_STATS_CHUNK_SIZE: u32 = 20;
 /// panics with `UnsupportedSchemaVersion` instead of being silently skipped
 /// or converted into a bogus "not found".
 fn decode_will_entry(env: &Env, id: u64) -> Option<Will> {
-    let raw: Option<Val> = env
-        .storage()
-        .persistent()
-        .get(&DataKey::Will(id));
+    let raw: Option<Val> = env.storage().persistent().get(&DataKey::Will(id));
     match raw {
         None => None,
         Some(raw) => match migration::decode_will(env, &raw) {
@@ -1360,6 +1359,105 @@ pub fn remove_owner_status_index_all(env: &Env, owner: &Address, will_id: u64) {
     }
 }
 
+/// Removes IDs of wills that are no longer live (or where `guardian` is no
+/// longer assigned) from the `GuardianWills` index for `guardian` (#443).
+fn trim_stale_guardian_index(env: &Env, guardian: &Address) {
+    let key = DataKey::GuardianWills(guardian.clone());
+    let ids: Vec<u64> = match env.storage().persistent().get(&key) {
+        Some(v) => v,
+        None => return,
+    };
+
+    let mut live_ids: Vec<u64> = Vec::new(env);
+    let mut found_stale = false;
+
+    for id in ids.iter() {
+        let is_current = match decode_will_entry(env, id) {
+            Some(will) => {
+                is_live_status(will.status) && will.guardians.iter().any(|g| &g.address == guardian)
+            }
+            None => false,
+        };
+        if is_current {
+            live_ids.push_back(id);
+        } else {
+            found_stale = true;
+        }
+    }
+
+    if found_stale {
+        if live_ids.is_empty() {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &live_ids);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, LIFETIME_THRESHOLD, BUMP_AMOUNT);
+        }
+    }
+}
+
+/// Checks, without writing new entries, that indexing a will for each
+/// guardian address would not exceed [`MAX_WILLS_PER_INDEX`] (#443).
+pub fn assert_guardian_index_capacity(env: &Env, guardians: &Vec<Address>) {
+    for guardian in guardians.iter() {
+        trim_stale_guardian_index(env, &guardian);
+        assert_single_index_capacity(env, &DataKey::GuardianWills(guardian));
+    }
+}
+
+/// Checks capacity for a slice/list of [`Guardian`] structs (#443).
+pub fn assert_guardian_struct_index_capacity(env: &Env, guardians: &Vec<crate::types::Guardian>) {
+    for guardian in guardians.iter() {
+        trim_stale_guardian_index(env, &guardian.address);
+        assert_single_index_capacity(env, &DataKey::GuardianWills(guardian.address.clone()));
+    }
+}
+
+/// Adds `will_id` to the index of wills `guardian` is assigned to, if not
+/// already present (#443).
+pub fn index_by_guardian(env: &Env, guardian: &Address, will_id: u64) {
+    index_push(env, DataKey::GuardianWills(guardian.clone()), will_id);
+}
+
+/// Removes `will_id` from the index of wills `guardian` is assigned to (#443).
+pub fn remove_guardian_index(env: &Env, guardian: &Address, will_id: u64) {
+    let key = DataKey::GuardianWills(guardian.clone());
+    let Some(ids) = env.storage().persistent().get::<_, Vec<u64>>(&key) else {
+        return;
+    };
+    if ids.first_index_of(will_id).is_none() {
+        return;
+    }
+    let mut new_ids = Vec::new(env);
+    for id in ids.iter() {
+        if id != will_id {
+            new_ids.push_back(id);
+        }
+    }
+    if new_ids.is_empty() {
+        env.storage().persistent().remove(&key);
+    } else {
+        env.storage().persistent().set(&key, &new_ids);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, LIFETIME_THRESHOLD, BUMP_AMOUNT);
+    }
+}
+
+/// Returns the list of will ids `guardian` is currently assigned to, also
+/// refreshing the TTL of the `GuardianWills` entry when present (#443).
+pub fn get_guardian_wills(env: &Env, guardian: &Address) -> Vec<u64> {
+    let key = DataKey::GuardianWills(guardian.clone());
+    let ids: Option<Vec<u64>> = env.storage().persistent().get(&key);
+    if ids.is_some() {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, LIFETIME_THRESHOLD, BUMP_AMOUNT);
+    }
+    ids.unwrap_or_else(|| Vec::new(env))
+}
+
 /// Returns the list of will ids `beneficiary` is named in.
 pub fn get_beneficiary_wills(env: &Env, beneficiary: &Address) -> Vec<u64> {
     let key = DataKey::BeneficiaryWills(beneficiary.clone());
@@ -2144,6 +2242,11 @@ pub fn archive_will(env: &Env, will: &Will) {
     // Remove from beneficiary indexes
     for beneficiary in will.beneficiaries.iter() {
         remove_beneficiary_index(env, &beneficiary.address, will.id);
+    }
+
+    // Remove from guardian indexes (#443)
+    for guardian in will.guardians.iter() {
+        remove_guardian_index(env, &guardian.address, will.id);
     }
 
     // Drop the per-will auxiliary entries, which `save_will` and

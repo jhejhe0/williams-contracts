@@ -522,6 +522,8 @@ mod issue_3_batch_delegate_test;
 /// `decimals()` interface before accepting a transfer.
 #[cfg(test)]
 mod issue_4_topup_sep41_test;
+#[cfg(test)]
+mod issues_440_443_test;
 
 use soroban_sdk::{
     contract, contractimpl, log, panic_with_error, symbol_short, token, xdr::ToXdr, Address, Bytes,
@@ -532,7 +534,8 @@ pub use errors::WillError;
 pub use migration::CURRENT_SCHEMA_VERSION;
 pub use storage::GuardianVoteRecord;
 pub use types::{
-    Allocation, Beneficiary, FailedPayoutRequest, Guardian, GuardianConsent, GuardianSpec,
+    Allocation, Beneficiary, FailedPayoutRequest, FailedPayoutRetryOutcome,
+    FailedPayoutRetryStatus, Guardian, GuardianConsent, GuardianSpec,
     GuardianVoteReason, HashedBeneficiary, OwnerStats, ProtocolStats, ProtocolStatsAudit,
     TokenLockedBalance, Will, WillPage, WillStatus, WillStatusTransition,
 };
@@ -971,6 +974,7 @@ impl WillContract {
         // this cheap in-contract check, not after the token transfer below
         // has already succeeded (#260).
         storage::assert_index_capacity(&env, &owner, &beneficiaries);
+        storage::assert_guardian_index_capacity(&env, &guardians);
 
         // Validate amounts and build the balances map.
         let mut balances: Map<Address, i128> = Map::new(&env);
@@ -1025,6 +1029,9 @@ impl WillContract {
         let token_count = balances.len();
         for beneficiary in beneficiaries.iter() {
             storage::index_by_beneficiary(&env, &beneficiary.address, will_id);
+        }
+        for guardian in guardians.iter() {
+            storage::index_by_guardian(&env, &guardian, will_id);
         }
 
         // Determine initial status and confirmation deadline (#43).
@@ -1273,6 +1280,9 @@ impl WillContract {
         for beneficiary in will.beneficiaries.iter() {
             storage::remove_beneficiary_index(&env, &beneficiary.address, will_id);
         }
+        for guardian in will.guardians.iter() {
+            storage::remove_guardian_index(&env, &guardian.address, will_id);
+        }
 
         storage::save_will(&env, &will);
 
@@ -1403,6 +1413,9 @@ impl WillContract {
             storage::remove_owner_index(&env, &owner, will_id);
             for beneficiary in will.beneficiaries.iter() {
                 storage::remove_beneficiary_index(&env, &beneficiary.address, will_id);
+            }
+            for guardian in will.guardians.iter() {
+                storage::remove_guardian_index(&env, &guardian.address, will_id);
             }
 
             storage::save_will(&env, &will);
@@ -1906,61 +1919,38 @@ impl WillContract {
     /// // Each beneficiary's token balance reflects their basis-point share.
     /// ```
     pub fn release_inheritance(env: Env, will_id: u64, caller: Option<Address>) {
-        let mut will = load_will(&env, will_id);
-        assert_status(
-            &env,
-            &will,
-            WillStatus::Triggered,
-            WillError::WillNotTriggered,
-        );
+        release_inheritance_inner(&env, will_id, caller, None);
+    }
 
-        // Timing invariant (#14, #442): funds may only leave via this path once
-        // the grace period has elapsed, i.e. `now >= grace_deadline`.
-        // The grace deadline second belongs to release_inheritance: at
-        // `now == grace_deadline`, `release_inheritance` succeeds and
-        // `emergency_checkin` / `guardian_cancel_trigger` fail, so exactly one
-        // of the two is valid at any timestamp and the outcome cannot depend on
-        // transaction order within a ledger (#354).
-        //
-        // #751 — this used to also bind its own local `grace_deadline` via
-        // `grace_period_end(&env, &will)` and re-check `now <= grace_deadline`
-        // nested inside this same condition, which both shadowed the
-        // `grace_deadline` function used in the outer check and -- because
-        // the outer `if` was never actually closed -- silently made this
-        // function's entire body (the state transition and the `distribute`
-        // call below) conditional on the grace period *not yet* having
-        // expired, the exact opposite of this function's purpose.
-        let now = env.ledger().timestamp();
-        if now <= grace_deadline(&env, &will) {
-            panic_with_error!(&env, WillError::GracePeriodNotExpired);
+    /// Releases a `Triggered` will whose grace period has elapsed, enforcing an
+    /// opt-in minimum keeper bounty on a chosen token (#440).
+    ///
+    /// Behaves identically to [`Self::release_inheritance`], except that after
+    /// computing the bounty plan (and before any state changes or transfers
+    /// persist), the contract verifies that the planned keeper bounty paid out
+    /// of `bounty_token` is at least `min_bounty_amount`. If the bound is not
+    /// met (for example because `keeper_bounty_bps` or the will's balance
+    /// changed before submission, `caller` is `None` or the owner, or the
+    /// bounty is paid in a different token), the call panics with
+    /// [`WillError::MinBountyNotMet`], leaving the will `Triggered` and all
+    /// funds intact.
+    ///
+    /// # Panics
+    /// - [`WillError::ZeroAmount`] if `min_bounty_amount <= 0`.
+    /// - [`WillError::MinBountyNotMet`] if the computed bounty in
+    ///   `bounty_token` is strictly less than `min_bounty_amount`.
+    /// - All panics of [`Self::release_inheritance`].
+    pub fn release_inheritance_min_bounty(
+        env: Env,
+        will_id: u64,
+        caller: Option<Address>,
+        bounty_token: Address,
+        min_bounty_amount: i128,
+    ) {
+        if min_bounty_amount <= 0 {
+            panic_with_error!(&env, WillError::ZeroAmount);
         }
-        if now < freeze_until(&env, will_id) {
-            panic_with_error!(&env, WillError::CountdownFrozen);
-        }
-
-        record_transition(
-            &env,
-            will_id,
-            WillStatus::Triggered,
-            WillStatus::Released,
-            &env.current_contract_address(),
-            symbol_short!("release"),
-        );
-
-        // The protocol's locked-value total for *every* token the will held is
-        // released inside `distribute`, whose effects block applies
-        // `storage::adjust_locked_for_balances(..., -1)` to `will.balances`
-        // exactly once, alongside `decrement_active_will_count`, before the
-        // token transfers below. Decrementing here as well would deduct each
-        // token twice and drive `total_locked_by_token` negative on every
-        // release (#6), so the single deduction is left to `distribute`.
-
-        // Re-validate status and size immediately before any funds move
-        // (#490, #491). See `assert_release_preconditions`.
-        assert_release_preconditions(&env, will_id, &will);
-
-        distribute(&env, &mut will, &caller);
-        storage::bump_instance_ttl(&env);
+        release_inheritance_inner(&env, will_id, caller, Some((bounty_token, min_bounty_amount)));
     }
 
     /// Delivers a payout that failed during a previous `distribute` call
@@ -2029,6 +2019,60 @@ impl WillContract {
         storage::remove_failed_payout(&env, will_id, &token, &recipient);
         // The exact `(will_id, token, recipient)` tuple is now resolved.
         events::payout_retried(&env, will_id, &token, &recipient, amount, true);
+    }
+
+    /// Recovers a recipient-authorized partial installment of a recorded failed
+    /// payout (#441).
+    ///
+    /// Recipients facing destination transfer caps or rate limits can pull a
+    /// recorded obligation in multiple installments up to the remaining debt.
+    /// Requires `recipient`'s authorization so third parties cannot fragment
+    /// the recipient's payout. Returns the remaining unpaid debt (`0` when
+    /// fully settled).
+    ///
+    /// # Panics
+    /// - [`WillError::ZeroAmount`] if `amount <= 0`.
+    /// - [`WillError::NoFailedPayout`] if no failed payout is recorded for
+    ///   `(will_id, token, recipient)`.
+    /// - [`WillError::InsufficientBalance`] if `amount` exceeds the recorded
+    ///   unpaid debt.
+    /// - Propagates the token contract's panic if the transfer fails, rolling
+    ///   back the state update so the recorded debt remains intact.
+    pub fn retry_failed_payout_partial(
+        env: Env,
+        will_id: u64,
+        token: Address,
+        recipient: Address,
+        amount: i128,
+    ) -> i128 {
+        recipient.require_auth();
+        if amount <= 0 {
+            panic_with_error!(&env, WillError::ZeroAmount);
+        }
+
+        let recorded = match storage::get_failed_payout(&env, will_id, &token, &recipient) {
+            Some(recorded) => recorded,
+            None => panic_with_error!(&env, WillError::NoFailedPayout),
+        };
+        if amount > recorded {
+            panic_with_error!(&env, WillError::InsufficientBalance);
+        }
+
+        let remaining = recorded - amount;
+        if remaining == 0 {
+            storage::remove_failed_payout(&env, will_id, &token, &recipient);
+        } else {
+            storage::set_failed_payout(&env, will_id, &token, &recipient, remaining);
+        }
+
+        token::Client::new(&env, &token).transfer(
+            &env.current_contract_address(),
+            &recipient,
+            &amount,
+        );
+
+        events::payout_retried(&env, will_id, &token, &recipient, amount, remaining == 0);
+        remaining
     }
 
     /// Retries up to [`BATCH_MAX`] failed payouts in a single invocation (#108).
@@ -2102,6 +2146,79 @@ impl WillContract {
         }
 
         succeeded
+    }
+
+    /// Retries up to [`BATCH_MAX`] failed payouts in a single invocation and
+    /// returns an ordered, typed outcome for every request (#442).
+    ///
+    /// Unlike [`Self::batch_retry_failed_payouts`], this entrypoint uses
+    /// `try_transfer` and attributes each input position to one of:
+    /// - [`FailedPayoutRetryStatus::Succeeded`] when the transfer succeeded and
+    ///   the recorded debt was cleared;
+    /// - [`FailedPayoutRetryStatus::NoFailedPayout`] when no debt is recorded
+    ///   (including when an earlier entry in the same batch already settled
+    ///   the same tuple);
+    /// - [`FailedPayoutRetryStatus::TransferFailed`] when the token contract
+    ///   refused the transfer, leaving the recorded debt in place.
+    ///
+    /// # Panics
+    /// - [`WillError::BatchTooLarge`] if `requests` holds more than
+    ///   [`BATCH_MAX`] entries.
+    pub fn batch_retry_payout_outcomes(
+        env: Env,
+        requests: Vec<FailedPayoutRequest>,
+    ) -> Vec<FailedPayoutRetryOutcome> {
+        let count: u32 = requests.len();
+        if count > BATCH_MAX {
+            panic_with_error!(&env, WillError::BatchTooLarge);
+        }
+
+        let mut outcomes: Vec<FailedPayoutRetryOutcome> = Vec::new(&env);
+        let contract_address = env.current_contract_address();
+
+        let mut idx: u32 = 0;
+        while idx < count {
+            let request = requests.get(idx).expect("batch request in bounds");
+            let status = match storage::get_failed_payout(
+                &env,
+                request.will_id,
+                &request.token,
+                &request.recipient,
+            ) {
+                None => FailedPayoutRetryStatus::NoFailedPayout,
+                Some(amount) => {
+                    let result = token::Client::new(&env, &request.token).try_transfer(
+                        &contract_address,
+                        &request.recipient,
+                        &amount,
+                    );
+                    if result.is_ok() {
+                        storage::remove_failed_payout(
+                            &env,
+                            request.will_id,
+                            &request.token,
+                            &request.recipient,
+                        );
+                        events::payout_retried(
+                            &env,
+                            request.will_id,
+                            &request.token,
+                            &request.recipient,
+                            amount,
+                            true,
+                        );
+                        FailedPayoutRetryStatus::Succeeded(amount)
+                    } else {
+                        FailedPayoutRetryStatus::TransferFailed(amount)
+                    }
+                }
+            };
+
+            outcomes.push_back(FailedPayoutRetryOutcome { request, status });
+            idx += 1;
+        }
+
+        outcomes
     }
 
     /// Redirects a recorded failed payout to a new destination address (#19).
@@ -2246,6 +2363,9 @@ impl WillContract {
         for beneficiary in will.beneficiaries.iter() {
             storage::remove_beneficiary_index(&env, &beneficiary.address, will_id);
         }
+        for guardian in will.guardians.iter() {
+            storage::remove_guardian_index(&env, &guardian.address, will_id);
+        }
 
         storage::save_will(&env, &will);
 
@@ -2302,6 +2422,9 @@ impl WillContract {
             will_id,
         );
         will.status = WillStatus::Settled;
+        for guardian in will.guardians.iter() {
+            storage::remove_guardian_index(&env, &guardian.address, will_id);
+        }
         storage::save_will(&env, &will);
 
         // Record the Released -> Settled transition so the audit trail from
@@ -2731,6 +2854,7 @@ impl WillContract {
                 consent: GuardianConsent::Pending,
             });
         }
+        sync_guardian_indexes(&env, will_id, &will.guardians, &guardian_structs);
         will.guardians = guardian_structs;
         will.guardian_votes = 0;
         will.guardian_cancel_vote_weight = 0;
@@ -2835,6 +2959,7 @@ impl WillContract {
                 consent: GuardianConsent::Pending,
             });
         }
+        sync_guardian_indexes(&env, will_id, &will.guardians, &guardian_structs);
         will.guardians = guardian_structs;
         will.guardian_threshold = threshold;
         will.guardian_votes = 0;
@@ -3028,6 +3153,7 @@ impl WillContract {
             let now = env.ledger().timestamp();
             storage::reset_guardian_votes(&env, &will);
             storage::reset_guardian_cancel_votes(&env, &will);
+            storage::assert_guardian_index_capacity(&env, &guardians);
             let mut guardian_structs: Vec<Guardian> = Vec::new(&env);
             for addr in new_guardians.iter() {
                 guardian_structs.push_back(Guardian {
@@ -3036,6 +3162,7 @@ impl WillContract {
                     consent: GuardianConsent::Pending,
                 });
             }
+            sync_guardian_indexes(&env, will_id, &will.guardians, &guardian_structs);
             will.guardians = guardian_structs;
             will.guardian_votes = 0;
             will.guardian_vote_weight = 0;
@@ -3831,6 +3958,36 @@ impl WillContract {
         wills
     }
 
+    /// Returns a bounded page of live wills where `guardian` is currently
+    /// assigned as a guardian (#443).
+    ///
+    /// Indexes are maintained across creation (`create_will`, `clone_will`,
+    /// `batch_create_wills`, `split_will`), replacement (`update_guardians`,
+    /// `update_guardians_weighted`, `update_will_settings`, `merge_wills`), and
+    /// closure/terminal transitions (`cancel_will`, `refund_unconfirmed_will`,
+    /// `guardian_cancel_pending_will`, `distribute`, `close_will`,
+    /// `archive_will`), so pages contain only current assignments.
+    pub fn get_wills_by_guardian(
+        env: Env,
+        guardian: Address,
+        cursor: Option<u64>,
+        limit: u32,
+    ) -> Vec<Will> {
+        let ids = storage::get_guardian_wills(&env, &guardian);
+        let paginated_ids = storage::paginate_ids(&env, &ids, cursor, limit);
+        let mut wills = Vec::new(&env);
+        for id in paginated_ids.iter() {
+            if let Ok(will) = storage::load_will(&env, id) {
+                if storage::is_live_status(will.status)
+                    && will.guardians.iter().any(|g| g.address == guardian)
+                {
+                    wills.push_back(will);
+                }
+            }
+        }
+        wills
+    }
+
     /// Fetches a caller-chosen set of wills by their ids in a single call.
     ///
     /// This is useful for application dashboards that already know a handful
@@ -4029,7 +4186,7 @@ impl WillContract {
                 &guardian,
                 symbol_short!("gtrigr"),
             );
-            distribute(&env, &mut will, &None);
+            distribute(&env, &mut will, &None, None);
         }
     }
 
@@ -4525,6 +4682,7 @@ impl WillContract {
         // this cheap in-contract check, not after the token transfer below
         // has already succeeded (#51).
         storage::assert_index_capacity(&env, &owner, &source.beneficiaries);
+        storage::assert_guardian_struct_index_capacity(&env, &source.guardians);
 
         // #54: Reject duplicate token addresses before any transfer, matching
         // the same guard in `create_will`. Duplicates would cause the legacy
@@ -4600,6 +4758,9 @@ impl WillContract {
 
         for beneficiary in source.beneficiaries.iter() {
             storage::index_by_beneficiary(&env, &beneficiary.address, will_id);
+        }
+        for guardian in source.guardians.iter() {
+            storage::index_by_guardian(&env, &guardian.address, will_id);
         }
 
         let will = Will {
@@ -4797,6 +4958,7 @@ impl WillContract {
                 primary_token_balance(&balances, &primary_token),
             );
 
+            storage::assert_guardian_index_capacity(&env, &guardians);
             let mut guardian_structs: Vec<Guardian> = Vec::new(&env);
             for addr in guardians.iter() {
                 guardian_structs.push_back(Guardian {
@@ -4812,6 +4974,9 @@ impl WillContract {
 
             for beneficiary in beneficiaries.iter() {
                 storage::index_by_beneficiary(&env, &beneficiary.address, will_id);
+            }
+            for guardian in guardians.iter() {
+                storage::index_by_guardian(&env, &guardian, will_id);
             }
 
             let (primary_token, _) = tokens.get_unchecked(0);
@@ -5286,10 +5451,14 @@ impl WillContract {
             }
         }
 
-        // Remove old beneficiary indexes for will_b
+        // Remove old beneficiary and guardian indexes for will_b
         for beneficiary in will_b.beneficiaries.iter() {
             storage::remove_beneficiary_index(&env, &beneficiary.address, will_id_b);
         }
+        for guardian in will_b.guardians.iter() {
+            storage::remove_guardian_index(&env, &guardian.address, will_id_b);
+        }
+        sync_guardian_indexes(&env, will_id_a, &original_guardians, &will_a.guardians);
 
         // Mark will_b as cancelled with zero balance
         will_b.balances = Map::new(&env);
@@ -5967,6 +6136,10 @@ impl WillContract {
         }
 
         let child_guardians = reset_all_guardians_consent(&env, &source.guardians);
+        storage::assert_guardian_struct_index_capacity(env, &child_guardians);
+        for g in child_guardians.iter() {
+            storage::index_by_guardian(env, &g.address, new_id);
+        }
         // Unmodified guardian lists on child wills inherit source cooldown timestamps (#37).
         // Only set `now` if the guardian list was altered during the split.
         let guardian_list_unmodified = child_guardians.len() == source.guardians.len()
@@ -7174,7 +7347,49 @@ fn collect_proportional_bounties(plan: &mut Map<Address, i128>, will: &Will) {
 /// amounts (and the owner refund) are computed from the pre-mutation
 /// balances, then all state is committed (status, balances, indexes), and
 /// only then are the external token transfers executed.
-fn distribute(env: &Env, will: &mut Will, keeper: &Option<Address>) {
+fn release_inheritance_inner(
+    env: &Env,
+    will_id: u64,
+    caller: Option<Address>,
+    min_bounty: Option<(Address, i128)>,
+) {
+    let mut will = load_will(env, will_id);
+    assert_status(
+        env,
+        &will,
+        WillStatus::Triggered,
+        WillError::WillNotTriggered,
+    );
+
+    let now = env.ledger().timestamp();
+    if now <= grace_deadline(env, &will) {
+        panic_with_error!(env, WillError::GracePeriodNotExpired);
+    }
+    if now < freeze_until(env, will_id) {
+        panic_with_error!(env, WillError::CountdownFrozen);
+    }
+
+    record_transition(
+        env,
+        will_id,
+        WillStatus::Triggered,
+        WillStatus::Released,
+        &env.current_contract_address(),
+        symbol_short!("release"),
+    );
+
+    assert_release_preconditions(env, will_id, &will);
+
+    distribute(env, &mut will, &caller, min_bounty);
+    storage::bump_instance_ttl(env);
+}
+
+fn distribute(
+    env: &Env,
+    will: &mut Will,
+    keeper: &Option<Address>,
+    min_bounty: Option<(Address, i128)>,
+) {
     // Defense in depth against double release (#458): every public caller
     // already asserts `Active`/`Triggered`, but a will that has left those
     // states must never be paid out again, whichever path reaches here.
@@ -7234,6 +7449,13 @@ fn distribute(env: &Env, will: &mut Will, keeper: &Option<Address>) {
                 }
             }
             None => collect_proportional_bounties(&mut bounty_plan, will),
+        }
+    }
+
+    if let Some((ref required_token, min_amount)) = min_bounty {
+        let planned = bounty_plan.get(required_token.clone()).unwrap_or(0);
+        if planned < min_amount {
+            panic_with_error!(env, WillError::MinBountyNotMet);
         }
     }
 
@@ -7496,6 +7718,9 @@ fn distribute(env: &Env, will: &mut Will, keeper: &Option<Address>) {
     for beneficiary in will.beneficiaries.iter() {
         storage::remove_beneficiary_index(env, &beneficiary.address, will.id);
     }
+    for guardian in will.guardians.iter() {
+        storage::remove_guardian_index(env, &guardian.address, will.id);
+    }
 
     storage::unindex_triggered_will(env, will.id);
     storage::save_will(env, will);
@@ -7640,6 +7865,32 @@ fn pay_or_record_failure(
 /// to it and may vote on the merged will, while a guardian who declined on
 /// both stays `Rejected` — terminal for them, keeping them out of the vote
 /// until the owner re-appoints them through `update_guardians`.
+/// Synchronizes `GuardianWills` reverse indexes when a will's guardian list
+/// is replaced or merged (#443).
+fn sync_guardian_indexes(
+    env: &Env,
+    will_id: u64,
+    old_guardians: &Vec<Guardian>,
+    new_guardians: &Vec<Guardian>,
+) {
+    let mut added: Vec<Address> = Vec::new(env);
+    for new_g in new_guardians.iter() {
+        if !old_guardians.iter().any(|old_g| old_g.address == new_g.address) {
+            added.push_back(new_g.address);
+        }
+    }
+    storage::assert_guardian_index_capacity(env, &added);
+
+    for old_g in old_guardians.iter() {
+        if !new_guardians.iter().any(|new_g| new_g.address == old_g.address) {
+            storage::remove_guardian_index(env, &old_g.address, will_id);
+        }
+    }
+    for addr in added.iter() {
+        storage::index_by_guardian(env, &addr, will_id);
+    }
+}
+
 fn more_advanced_consent(a: GuardianConsent, b: GuardianConsent) -> GuardianConsent {
     match (a, b) {
         (GuardianConsent::Rejected, GuardianConsent::Rejected) => GuardianConsent::Rejected,

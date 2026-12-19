@@ -159,6 +159,31 @@ pub struct FailedPayoutRequest {
     pub recipient: Address,
 }
 
+/// Per-request outcome of [`batch_retry_payout_outcomes`](crate::WillContract::batch_retry_payout_outcomes) (#442).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FailedPayoutRetryStatus {
+    /// The transfer succeeded and the recorded failed payout of `amount` was cleared.
+    Succeeded(i128),
+    /// No failed payout is currently recorded for this `(will_id, token, recipient)` tuple
+    /// (never failed, already settled, or already cleared by an earlier entry in the batch).
+    NoFailedPayout,
+    /// A failed payout of `amount` was recorded, but the token contract refused the transfer;
+    /// the record remains in place for a later retry.
+    TransferFailed(i128),
+}
+
+/// Ordered, attributable outcome for a single entry in
+/// [`batch_retry_payout_outcomes`](crate::WillContract::batch_retry_payout_outcomes) (#442).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FailedPayoutRetryOutcome {
+    /// The original request tuple this outcome corresponds to.
+    pub request: FailedPayoutRequest,
+    /// Whether the retry succeeded, found no recorded debt, or was refused by the token.
+    pub status: FailedPayoutRetryStatus,
+}
+
 /// Aggregate protocol statistics that can be queried directly on-chain.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]

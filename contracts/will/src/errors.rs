@@ -378,4 +378,8 @@ pub enum WillError {
     /// `refund_unconfirmed_will` or `guardian_cancel_pending_will` is recorded
     /// as a recoverable liability instead of rolling back the whole refund.
     NoDeferredOwnerRefund = 60,
+    /// `release_inheritance_min_bounty` was called with a minimum bounty
+    /// requirement that the computed keeper bounty for the requested token
+    /// did not meet (#440).
+    MinBountyNotMet = 61,
 }
