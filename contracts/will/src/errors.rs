@@ -378,8 +378,10 @@ pub enum WillError {
     /// `refund_unconfirmed_will` or `guardian_cancel_pending_will` is recorded
     /// as a recoverable liability instead of rolling back the whole refund.
     NoDeferredOwnerRefund = 60,
-    /// `release_inheritance_min_bounty` was called with a minimum bounty
-    /// requirement that the computed keeper bounty for the requested token
-    /// did not meet (#440).
-    MinBountyNotMet = 61,
+    /// A deadline-bearing instruction (such as `update_periods_with_deadline`)
+    /// was submitted after its application-level expiration timestamp (#457).
+    InstructionExpired = 61,
+    /// `update_guardians_weighted_cas` was called with an `expected_digest`
+    /// that does not match the will's current guardian configuration digest (#458).
+    GuardianConfigMismatch = 62,
 }

@@ -318,7 +318,7 @@ Every state-mutating entry point publishes exactly one event so that off-chain i
 | `update_will_settings` | `"setupd"` | `(owner: Address, update_fields: Vec<Symbol>)` — also emits `"guardup"` when guardians change |
 | `close_will` | `"closed"` | `owner: Address` |
 | `top_up` | `"topup"` | `(owner: Address, token: Address, amount: i128, new_balance: i128)` |
-| `guardian_trigger` | `"gvote"` | `(guardian: Address, weight: u32, total_weight: u32)` |
+| `guardian_trigger` | `"gvote"` | `(guardian: Address, weight: u32, total_weight: u32, reason: GuardianVoteReason)` |
 | `accept_guardian_role` | `"gaccept"` | `guardian: Address` |
 | `reject_guardian_role` | `"greject"` | `guardian: Address` |
 | `guardian_cancel` (cancel vote) | `"gcvote"` | `(guardian: Address, weight: u32, total_weight: u32)` |
@@ -608,3 +608,9 @@ This repo participates in the **Stellar Wave Program** on [Drips](https://drips.
 
 <!-- handsoff-issue-424 -->
 - #424: Expose a bounded status-only batch read
+
+<!-- handsoff-issue-437 -->
+- #437: Make emergency check-in report the superseded release deadline
+
+<!-- handsoff-issue-439 -->
+- #439: Provide a read-only reason when release is unavailable

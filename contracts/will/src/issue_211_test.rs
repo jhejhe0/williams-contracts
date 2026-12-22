@@ -212,3 +212,134 @@ fn keepalive_rejected_for_non_released_will() {
     let result = client.try_keepalive_released_will(&will_id, &holder);
     assert!(result.is_err());
 }
+
+/// Issue #448: will-scoped scalar custody balance query.
+///
+/// `get_will_token_balance` returns the custody balance for a single will and
+/// token, giving indexers a compact view without pulling the full balances map
+/// from `get_will` or the protocol-wide exact-token total.
+#[test]
+fn will_token_balance_absent_token_is_zero() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let owner = Address::generate(&env);
+    let token = setup_token(&env, &admin);
+    let other_token = setup_token(&env, &admin);
+
+    let contract_id = env.register_contract(None, WillContract);
+    let client = WillContractClient::new(&env, &contract_id);
+
+    let mut beneficiaries = Vec::new(&env);
+    let mut hashes = Vec::new(&env);
+    beneficiaries.push_back(Address::generate(&env));
+    hashes.push_back(hash_of(&env, 1));
+
+    let total: i128 = 1_000_000;
+    mint(&env, &token, &owner, total);
+
+    let will_id = client.create_will(
+        &owner,
+        &token,
+        &total,
+        &beneficiaries,
+        &hashes,
+        &0u64,
+    );
+
+    // The will holds the deposited token.
+    assert_eq!(client.get_will_token_balance(&will_id, &token), total);
+    // A token never deposited into this will reports zero.
+    assert_eq!(client.get_will_token_balance(&will_id, &other_token), 0);
+}
+
+#[test]
+fn will_token_balance_tracks_top_ups() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let owner = Address::generate(&env);
+    let token = setup_token(&env, &admin);
+
+    let contract_id = env.register_contract(None, WillContract);
+    let client = WillContractClient::new(&env, &contract_id);
+
+    let mut beneficiaries = Vec::new(&env);
+    let mut hashes = Vec::new(&env);
+    beneficiaries.push_back(Address::generate(&env));
+    hashes.push_back(hash_of(&env, 1));
+
+    let total: i128 = 1_000_000;
+    mint(&env, &token, &owner, total * 2);
+
+    let will_id = client.create_will(
+        &owner,
+        &token,
+        &total,
+        &beneficiaries,
+        &hashes,
+        &0u64,
+    );
+    assert_eq!(client.get_will_token_balance(&will_id, &token), total);
+
+    // Top up the will with additional custody of the same token.
+    client.deposit(&will_id, &token, &total);
+    assert_eq!(client.get_will_token_balance(&will_id, &token), total * 2);
+}
+
+#[test]
+fn will_token_balance_after_release() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let owner = Address::generate(&env);
+    let token = setup_token(&env, &admin);
+
+    let contract_id = env.register_contract(None, WillContract);
+    let client = WillContractClient::new(&env, &contract_id);
+
+    let (will_id, _beneficiaries) =
+        create_released_will_with_hashed_reserves(&env, &client, &token, &owner, 2);
+
+    // After release the custody balance for the token is fully distributed.
+    assert_eq!(client.get_will_token_balance(&will_id, &token), 0);
+}
+
+#[test]
+fn will_token_balance_terminal_record() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let owner = Address::generate(&env);
+    let token = setup_token(&env, &admin);
+
+    let contract_id = env.register_contract(None, WillContract);
+    let client = WillContractClient::new(&env, &contract_id);
+
+    let mut beneficiaries = Vec::new(&env);
+    let mut hashes = Vec::new(&env);
+    beneficiaries.push_back(Address::generate(&env));
+    hashes.push_back(hash_of(&env, 1));
+
+    let total: i128 = 1_000_000;
+    mint(&env, &token, &owner, total);
+
+    let will_id = client.create_will(
+        &owner,
+        &token,
+        &total,
+        &beneficiaries,
+        &hashes,
+        &0u64,
+    );
+
+    // Cancel the will, moving it to a terminal state.
+    client.cancel(&will_id);
+
+    // A terminal record reports zero custody for the token.
+    assert_eq!(client.get_will_token_balance(&will_id, &token), 0);
+}

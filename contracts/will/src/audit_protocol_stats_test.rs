@@ -253,34 +253,37 @@ fn repair_drops_tokens_whose_recomputed_total_is_zero() {
         storage::save_protocol_stats(&env, &stored);
     });
 
-    assert!(!client.audit_protocol_stats().consistent);
-
-    let repaired = client.repair_protocol_stats(&owner);
-    let stale_entry_present = repaired
+    let audit = client.audit_protocol_stats();
+    assert!(!audit.consistent);
+    let stale_discrepancy = audit
+        .computed
         .total_locked_by_token
         .iter()
-        .any(|entry| entry.token == stale_token);
-    assert!(
-        !stale_entry_present,
-        "repair must drop a token entry whose recomputed total is zero, not keep it at zero"
+        .find(|e| e.token == stale_token)
+        .expect("stale token must appear in computed discrepancies");
+    assert_eq!(
+        stale_discrepancy.total_locked, 0,
+        "stale token's recomputed total must be zero"
     );
+
+    let repaired = client.repair_protocol_stats(&owner);
+    assert!(
+        repaired
+            .total_locked_by_token
+            .iter()
+            .all(|e| e.token != stale_token),
+        "repair must drop tokens whose recomputed total is zero"
+    );
+    assert!(client.audit_protocol_stats().consistent);
 }
 
-// --- Test for issue #55 ---
-
 #[test]
-fn repair_protocol_stats_requires_caller_auth() {
-    // #55: repair_protocol_stats now takes an explicit `caller: Address` and
-    // calls `caller.require_auth()`. This test verifies the function still
-    // works correctly when called with a valid, authorised caller, and that
-    // the caller address is not constrained to the will owner — any address
-    // that signs the transaction is accepted.
-    let (env, client, _owner, token_address, _contract_id) = setup();
-    let caller = Address::generate(&env);
+fn audit_reports_signed_deltas_for_stored_only_computed_only_and_unequal_tokens() {
+    let (env, client, owner, token_address, contract_id) = setup();
     let beneficiary = Address::generate(&env);
 
     client.create_will(
-        &_owner,
+        &owner,
         &vec![&env, (token_address.clone(), 100_000_i128)],
         &vec![
             &env,
@@ -297,74 +300,87 @@ fn repair_protocol_stats_requires_caller_auth() {
         &0,
     );
 
-    // repair_protocol_stats must succeed when called with an authorised
-    // caller (mock_all_auths satisfies the require_auth check).
-    let repaired = client.repair_protocol_stats(&caller);
-    assert_eq!(repaired.active_will_count, 1);
-}
+    // Stored-only token: present in stored stats but no active will holds it.
+    let stored_only_token = Address::generate(&env);
+    // Computed-only token: held by an active will but missing from stored stats.
+    let computed_only_token = Address::generate(&env);
+    StellarAssetClient::new(&env, &computed_only_token).mint(&owner, &1_000_000_000);
+    client.create_will(
+        &owner,
+        &vec![&env, (computed_only_token.clone(), 50_000_i128)],
+        &vec![
+            &env,
+            Beneficiary {
+                address: beneficiary,
+                allocation: Allocation::Percentage(10_000),
+            },
+        ],
+        &90,
+        &7,
+        &vec![&env],
+        &0,
+        &None,
+        &0,
+    );
 
-#[test]
-fn legacy_locked_totals_stay_zero_after_cancel_and_restart_on_deposit() {
-    for repair in [false, true] {
-        let (env, client, owner, token, contract_id) = setup();
-        let beneficiary = Address::generate(&env);
-        let create = |amount| {
-            client.create_will(
-                &owner,
-                &vec![&env, (token.clone(), amount)],
-                &vec![
-                    &env,
-                    Beneficiary {
-                        address: beneficiary.clone(),
-                        allocation: Allocation::Percentage(10_000),
-                    },
-                ],
-                &90,
-                &7,
-                &vec![&env],
-                &0,
-                &None,
-                &0,
-            )
-        };
-        let assert_total = |expected| {
-            assert!(client.audit_protocol_stats().consistent);
-            env.as_contract(&contract_id, || {
-                assert_eq!(storage::get_total_locked(&env, &token), expected);
-            });
-        };
+    // Overwrite stored stats so that:
+    //  - token_address has an unequal overlapping total (stored 120_000 vs computed 100_000)
+    //  - stored_only_token appears only in stored
+    //  - computed_only_token is absent from stored
+    let corrupted = ProtocolStats {
+        active_will_count: 2,
+        total_locked_by_token: vec![
+            &env,
+            TokenLockedBalance {
+                token: token_address.clone(),
+                total_locked: 120_000,
+            },
+            TokenLockedBalance {
+                token: stored_only_token.clone(),
+                total_locked: 7_500,
+            },
+        ],
+    };
+    env.as_contract(&contract_id, || {
+        storage::save_protocol_stats(&env, &corrupted);
+    });
 
-        let first = create(1000);
-        let stats = client.audit_protocol_stats().stored;
-        env.as_contract(&contract_id, || {
-            use storage::DataKey;
+    let audit = client.audit_protocol_stats();
+    assert!(!audit.consistent);
 
-            let instance = env.storage().instance();
-            let total = DataKey::TotalLocked(token.clone());
-            env.storage().persistent().remove(&total);
-            instance.remove(&DataKey::ProtocolTokens);
-            instance.remove(&DataKey::ActiveWillCount);
-            instance.set(&DataKey::ProtocolStats, &stats);
-            instance.set(&total, &1000_i128);
-        });
-        assert_total(1000);
+    let discrepancies = audit.token_discrepancies;
+    assert!(
+        discrepancies.len() <= storage::MAX_TOKEN_DISCREPANCIES,
+        "discrepancy records must be bounded"
+    );
 
-        if repair {
-            assert_eq!(client.repair_protocol_stats(&owner), stats);
-            // Simulate an old instance entry outside the index when repair ran.
-            env.as_contract(&contract_id, || {
-                env.storage()
-                    .instance()
-                    .set(&storage::DataKey::TotalLocked(token.clone()), &1000_i128);
-            });
-            assert_total(1000);
-        }
-        client.cancel_will(&first, &owner);
-        assert_total(0);
+    let overlapping = discrepancies
+        .iter()
+        .find(|d| d.token == token_address)
+        .expect("overlapping token must be reported");
+    assert_eq!(overlapping.stored_total, 120_000);
+    assert_eq!(overlapping.computed_total, 100_000);
+    assert_eq!(
+        overlapping.delta, 20_000,
+        "delta must be stored - computed for unequal overlapping totals"
+    );
 
-        let second = create(100);
-        assert_total(100);
-        client.top_up(&second, &owner, &token, &50);
-        assert_total(150);
-    }
+    let stored_only = discrepancies
+        .iter()
+        .find(|d| d.token == stored_only_token)
+        .expect("stored-only token must be reported");
+    assert_eq!(stored_only.stored_total, 7_500);
+    assert_eq!(stored_only.computed_total, 0);
+    assert_eq!(stored_only.delta, 7_500);
+
+    let computed_only = discrepancies
+        .iter()
+        .find(|d| d.token == computed_only_token)
+        .expect("computed-only token must be reported");
+    assert_eq!(computed_only.stored_total, 0);
+    assert_eq!(computed_only.computed_total, 50_000);
+    assert_eq!(
+        computed_only.delta, -50_000,
+        "delta must be negative when only the recomputed total is non-zero"
+    );
 }

@@ -120,6 +120,8 @@ mod reentrancy_test;
 /// per-token breakdowns (see event_snapshot_test module docs).
 #[cfg(test)]
 mod event_snapshot_test;
+#[cfg(test)]
+mod issue_470_471_472_473_test;
 
 /// Regression coverage for triggered-will lifecycle bookkeeping.
 #[cfg(test)]
@@ -428,6 +430,8 @@ mod issue_57_58_59_60_test;
 mod migrate_will_test;
 #[cfg(test)]
 mod issue_110_test;
+#[cfg(test)]
+mod issues_460_461_462_463_test;
 
 #[cfg(test)]
 mod issue_101_test;
@@ -525,9 +529,13 @@ mod issue_4_topup_sep41_test;
 #[cfg(test)]
 mod issues_440_443_test;
 
+/// Regression tests for issues #456, #457, #458, and #459.
+#[cfg(test)]
+mod issues_456_457_458_459_test;
+
 use soroban_sdk::{
     contract, contractimpl, log, panic_with_error, symbol_short, token, xdr::ToXdr, Address, Bytes,
-    Env, Map, Vec,
+    BytesN, Env, Map, Vec,
 };
 
 pub use errors::WillError;
@@ -537,7 +545,7 @@ pub use types::{
     Allocation, Beneficiary, FailedPayoutRequest, FailedPayoutRetryOutcome,
     FailedPayoutRetryStatus, Guardian, GuardianConsent, GuardianSpec,
     GuardianVoteReason, HashedBeneficiary, OwnerStats, ProtocolStats, ProtocolStatsAudit,
-    TokenLockedBalance, Will, WillPage, WillStatus, WillStatusTransition,
+    ProtocolStatsChunk, TokenLockedBalance, Will, WillPage, WillStatus, WillStatusTransition,
 };
 
 /// Semantic version of the contract logic, encoded as
@@ -1387,7 +1395,14 @@ impl WillContract {
         will.guardian_votes = live_votes;
         storage::save_will(&env, &will);
 
-        events::guardian_voted(&env, will_id, &guardian, weight, will.guardian_vote_weight);
+        events::guardian_voted(
+            &env,
+            will_id,
+            &guardian,
+            weight,
+            will.guardian_vote_weight,
+            GuardianVoteReason::Other,
+        );
 
         if will.guardian_vote_weight >= will.guardian_threshold {
             // Quorum reached: cancel the will and refund the owner.
@@ -2898,78 +2913,53 @@ impl WillContract {
         owner.require_auth();
         let mut will = load_owned(&env, will_id, &owner);
         assert_status(&env, &will, WillStatus::Active, WillError::WillNotActive);
+        apply_update_guardians_weighted(&env, &mut will, &owner, guardians, guardian_threshold);
+    }
 
-        let mut addrs: Vec<Address> = Vec::new(&env);
-        for g in guardians.iter() {
-            addrs.push_back(g.address.clone());
+    /// Returns the SHA-256 configuration digest of `will_id`'s current guardian
+    /// list, threshold, and last-updated timestamp (#458).
+    ///
+    /// Pass this digest as `expected_digest` to
+    /// [`Self::update_guardians_weighted_cas`] so concurrent owner devices
+    /// cannot overwrite each other's guardian edits.
+    ///
+    /// # Panics
+    /// - [`WillError::WillNotFound`] if `will_id` does not exist.
+    pub fn get_guardian_config_digest(env: Env, will_id: u64) -> BytesN<32> {
+        let will = load_will(&env, will_id);
+        compute_guardian_config_digest(&env, &will)
+    }
+
+    /// Compare-and-set variant of [`Self::update_guardians_weighted`] (#458).
+    ///
+    /// Rejects the update with [`WillError::GuardianConfigMismatch`] if the
+    /// will's current guardian configuration digest does not match
+    /// `expected_digest`, without resetting guardian consents, votes, or
+    /// cooldowns. Returns the new configuration digest on success.
+    ///
+    /// # Panics
+    /// - [`WillError::NotOwner`] if `owner` does not own `will_id`.
+    /// - [`WillError::WillNotActive`] if the will is not `Active`.
+    /// - [`WillError::GuardianConfigMismatch`] if `expected_digest` is stale.
+    /// - [`WillError::InvalidGuardianThreshold`] or
+    ///   [`WillError::GuardianCancelInProgress`] under the same conditions as
+    ///   [`Self::update_guardians_weighted`].
+    pub fn update_guardians_weighted_cas(
+        env: Env,
+        will_id: u64,
+        owner: Address,
+        guardians: Vec<GuardianSpec>,
+        guardian_threshold: Option<u32>,
+        expected_digest: BytesN<32>,
+    ) -> BytesN<32> {
+        owner.require_auth();
+        let mut will = load_owned(&env, will_id, &owner);
+        assert_status(&env, &will, WillStatus::Active, WillError::WillNotActive);
+        if compute_guardian_config_digest(&env, &will) != expected_digest {
+            panic_with_error!(&env, WillError::GuardianConfigMismatch);
         }
-        assert_valid_guardians(&env, &owner, &addrs);
-        assert_no_guardian_cancel_in_flight(&env, &will);
-
-        let threshold = guardian_threshold.unwrap_or(will.guardian_threshold);
-        if !guardians.is_empty() {
-            // Quorum in guardian_trigger/guardian_cancel is checked against
-            // accumulated vote *weight*, not vote count, so the threshold must
-            // be validated against the guardians' total weight rather than
-            // their count.
-            //
-            // Weights are caller-supplied, so the sum is accumulated with
-            // `checked_add` rather than `sum()`: a few large weights would
-            // otherwise overflow the `u32` total and, with the release
-            // profile's `overflow-checks` on, abort the whole call with an
-            // opaque arithmetic trap instead of a typed error the caller can
-            // act on (#356). The per-guardian `MAX_GUARDIAN_WEIGHT` cap is
-            // enforced in the same loop and keeps the sum well inside `u32`;
-            // `checked_add` is kept as the guarantee that no future change to
-            // that cap can reintroduce a trap here.
-            let mut total_weight: u32 = 0;
-            for g in guardians.iter() {
-                // A weight of zero is rejected outright rather than silently
-                // promoted: a caller passing a zero-weight guardian expecting
-                // it to be excluded from quorum would otherwise see it
-                // promoted to weight 1, skewing total_weight and the
-                // resulting threshold range in a way they did not intend (#489).
-                if g.weight == 0 {
-                    panic_with_error!(&env, WillError::InvalidGuardianThreshold);
-                }
-                if g.weight > MAX_GUARDIAN_WEIGHT {
-                    panic_with_error!(&env, WillError::InvalidGuardianThreshold);
-                }
-                match total_weight.checked_add(g.weight) {
-                    Some(sum) => total_weight = sum,
-                    None => panic_with_error!(&env, WillError::InvalidGuardianThreshold),
-                }
-            }
-            let threshold_range = 1..=total_weight;
-            if !threshold_range.contains(&threshold) {
-                panic_with_error!(&env, WillError::InvalidGuardianThreshold);
-            }
-        }
-
-        let now = env.ledger().timestamp();
-        storage::reset_guardian_votes(&env, &will);
-        storage::reset_guardian_cancel_votes(&env, &will);
-        let mut guardian_structs: Vec<Guardian> = Vec::new(&env);
-        for g in guardians.iter() {
-            // g.weight is already validated non-zero above when the list is
-            // non-empty; when empty this loop never runs.
-            guardian_structs.push_back(Guardian {
-                address: g.address,
-                weight: g.weight,
-                consent: GuardianConsent::Pending,
-            });
-        }
-        sync_guardian_indexes(&env, will_id, &will.guardians, &guardian_structs);
-        will.guardians = guardian_structs;
-        will.guardian_threshold = threshold;
-        will.guardian_votes = 0;
-        will.guardian_vote_weight = 0;
-        will.guardian_cancel_votes = 0;
-        will.guardian_cancel_vote_weight = 0;
-        will.guardian_list_updated_at = now;
-        storage::save_will(&env, &will);
-
-        events::guardians_updated(&env, will_id, &owner, &will.guardians);
+        apply_update_guardians_weighted(&env, &mut will, &owner, guardians, guardian_threshold);
+        compute_guardian_config_digest(&env, &will)
     }
 
     /// Updates the check-in and/or grace period for an active will.
@@ -3005,46 +2995,41 @@ impl WillContract {
         grace_period_days: Option<u64>,
     ) {
         owner.require_auth();
-        let mut will = load_owned(&env, will_id, &owner);
-        assert_status(&env, &will, WillStatus::Active, WillError::WillNotActive);
+        apply_period_update(&env, will_id, &owner, checkin_period_days, grace_period_days);
+    }
 
-        // Update checkin period if provided
-        if let Some(new_checkin) = checkin_period_days {
-            let valid = 1..=MAX_PERIOD_DAYS;
-            if !valid.contains(&new_checkin) {
-                panic_with_error!(&env, WillError::InvalidPeriod);
-            }
-            will.checkin_period_days = new_checkin;
+    /// Updates the check-in and/or grace period for an active will only if
+    /// executed at or before `deadline` (#457).
+    ///
+    /// Prevents stale owner-signed instructions from resetting `last_checkin`
+    /// and shifting the next inactivity cutoff after `deadline` has passed.
+    ///
+    /// # Parameters
+    /// - `will_id`: the will to update
+    /// - `owner`: the will's owner; must authorize this call
+    /// - `checkin_period_days`: new check-in period (optional); 1 to `MAX_PERIOD_DAYS`
+    /// - `grace_period_days`: new grace period (optional); 1 to `MAX_PERIOD_DAYS`
+    /// - `deadline`: inclusive ledger timestamp expiration for this instruction
+    ///
+    /// # Panics
+    /// - [`WillError::InstructionExpired`] if `env.ledger().timestamp() > deadline`.
+    /// - [`WillError::NotOwner`] if `owner` does not own `will_id`.
+    /// - [`WillError::WillNotActive`] if the will is not `Active`.
+    /// - [`WillError::InvalidPeriod`] if either period is zero or exceeds
+    ///   [`MAX_PERIOD_DAYS`].
+    pub fn update_periods_with_deadline(
+        env: Env,
+        will_id: u64,
+        owner: Address,
+        checkin_period_days: Option<u64>,
+        grace_period_days: Option<u64>,
+        deadline: u64,
+    ) {
+        owner.require_auth();
+        if env.ledger().timestamp() > deadline {
+            panic_with_error!(&env, WillError::InstructionExpired);
         }
-
-        // Update grace period if provided
-        if let Some(new_grace) = grace_period_days {
-            let valid = 1..=MAX_PERIOD_DAYS;
-            if !valid.contains(&new_grace) {
-                panic_with_error!(&env, WillError::InvalidPeriod);
-            }
-            will.grace_period_days = new_grace;
-        }
-
-        // Reset last_checkin to now so the new periods apply from this moment,
-        // preventing retroactive expiration if the owner reduces the period below
-        // the already elapsed time (#15, #33).
-        let now = env.ledger().timestamp();
-        will.last_checkin = now;
-        let period_seconds = checked_days_to_seconds(&env, will.checkin_period_days);
-        let calculated_deadline = checked_add_timestamp(&env, now, period_seconds);
-        let next_deadline =
-            core::cmp::max(calculated_deadline, checked_add_timestamp(&env, now, 1));
-        storage::save_will(&env, &will);
-
-        events::periods_updated(
-            &env,
-            will_id,
-            &owner,
-            will.checkin_period_days,
-            will.grace_period_days,
-            next_deadline,
-        );
+        apply_period_update(&env, will_id, &owner, checkin_period_days, grace_period_days);
     }
 
     /// Atomically updates multiple will settings (beneficiaries, guardians, and periods)
@@ -3549,6 +3534,7 @@ impl WillContract {
     /// Tokens whose recomputed total is zero are dropped from the stored list.
     pub fn repair_protocol_stats(env: Env, caller: Address) -> ProtocolStats {
         caller.require_auth();
+        let before = storage::get_protocol_stats(&env);
         let computed = storage::recompute_protocol_stats(&env);
         let mut total_locked_by_token = Vec::new(&env);
         for entry in computed.total_locked_by_token.iter() {
@@ -3560,7 +3546,17 @@ impl WillContract {
             active_will_count: computed.active_will_count,
             total_locked_by_token,
         };
+        let changed_token_count = storage::count_changed_token_totals(&before, &repaired);
         storage::save_protocol_stats(&env, &repaired);
+        events::protocol_stats_repaired(
+            &env,
+            &caller,
+            before.active_will_count,
+            repaired.active_will_count,
+            before.total_locked_by_token.len(),
+            repaired.total_locked_by_token.len(),
+            changed_token_count,
+        );
         repaired
     }
 
@@ -3574,6 +3570,20 @@ impl WillContract {
         batch_size: u32,
     ) -> (ProtocolStats, u64, bool) {
         storage::recompute_protocol_stats_chunk(&env, start_id, batch_size)
+    }
+
+    /// Recomputes a bounded chunk of protocol statistics with an explicit
+    /// snapshot boundary (`last_id`) and mutation epoch (`stats_epoch`) (#462).
+    ///
+    /// Clients paginating across multiple chunks can compare `(last_id, stats_epoch)`
+    /// against the first chunk to detect intervening will creations, updates, or
+    /// archivals.
+    pub fn recompute_protocol_stats_chunk_snapshot(
+        env: Env,
+        start_id: u64,
+        batch_size: u32,
+    ) -> Result<ProtocolStatsChunk, WillError> {
+        storage::recompute_protocol_stats_chunk_snapshot(&env, start_id, batch_size)
     }
 
     /// Returns the list of will ids currently in `Triggered` status.
@@ -3608,6 +3618,16 @@ impl WillContract {
     /// for the full bounding strategy.
     pub fn get_triggered_wills(env: Env, cursor: Option<u64>, limit: u32) -> Vec<u64> {
         storage::get_triggered_wills_page(&env, cursor, limit)
+    }
+
+    /// Resolves the canonical portfolio discovery address for `owner` (#461).
+    ///
+    /// Returns `owner` unchanged when no portfolio migration alias is
+    /// recorded, or follows the recorded `OwnerDiscoveryAlias` chain to the
+    /// current destination address so new clients can query the active
+    /// portfolio without replaying historical migration events.
+    pub fn get_discovery_owner(env: Env, owner: Address) -> Address {
+        storage::discovery_owner(&env, &owner)
     }
 
     /// Returns a page of wills owned by `owner`.
@@ -3958,34 +3978,25 @@ impl WillContract {
         wills
     }
 
-    /// Returns a bounded page of live wills where `guardian` is currently
-    /// assigned as a guardian (#443).
+    /// Returns the number of wills in which `beneficiary` is currently indexed (#470).
     ///
-    /// Indexes are maintained across creation (`create_will`, `clone_will`,
-    /// `batch_create_wills`, `split_will`), replacement (`update_guardians`,
-    /// `update_guardians_weighted`, `update_will_settings`, `merge_wills`), and
-    /// closure/terminal transitions (`cancel_will`, `refund_unconfirmed_will`,
-    /// `guardian_cancel_pending_will`, `distribute`, `close_will`,
-    /// `archive_will`), so pages contain only current assignments.
-    pub fn get_wills_by_guardian(
-        env: Env,
-        guardian: Address,
-        cursor: Option<u64>,
-        limit: u32,
-    ) -> Vec<Will> {
-        let ids = storage::get_guardian_wills(&env, &guardian);
-        let paginated_ids = storage::paginate_ids(&env, &ids, cursor, limit);
-        let mut wills = Vec::new(&env);
-        for id in paginated_ids.iter() {
-            if let Ok(will) = storage::load_will(&env, id) {
-                if storage::is_live_status(will.status)
-                    && will.guardians.iter().any(|g| g.address == guardian)
-                {
-                    wills.push_back(will);
-                }
-            }
-        }
-        wills
+    /// Matches the total count of wills returned by a complete page traversal
+    /// of [`Self::get_wills_by_beneficiary`], without loading or returning the
+    /// full `Will` records.
+    pub fn get_beneficiary_will_count(env: Env, beneficiary: Address) -> u32 {
+        storage::get_beneficiary_wills_count(&env, &beneficiary)
+    }
+
+    /// Returns the discovery index utilization (`used`, `available`, `capacity`)
+    /// for `owner`'s `OwnerWills` index (#471).
+    pub fn get_owner_index_utilization(env: Env, owner: Address) -> IndexUtilization {
+        storage::get_owner_index_utilization(&env, &owner)
+    }
+
+    /// Returns the discovery index utilization (`used`, `available`, `capacity`)
+    /// for `beneficiary`'s `BeneficiaryWills` index (#471).
+    pub fn get_beneficiary_index_util(env: Env, beneficiary: Address) -> IndexUtilization {
+        storage::get_beneficiary_index_utilization(&env, &beneficiary)
     }
 
     /// Fetches a caller-chosen set of wills by their ids in a single call.
@@ -4172,7 +4183,14 @@ impl WillContract {
         will.guardian_votes = live_votes;
         storage::save_will(&env, &will);
 
-        events::guardian_voted(&env, will_id, &guardian, weight, will.guardian_vote_weight);
+        events::guardian_voted(
+            &env,
+            will_id,
+            &guardian,
+            weight,
+            will.guardian_vote_weight,
+            reason,
+        );
 
         if will.guardian_vote_weight >= will.guardian_threshold
             && guardian_vote_freshness::live_guardian_vote_weight(&env, will_id, &will, now)
@@ -5583,6 +5601,17 @@ impl WillContract {
         storage::paginate_history(&env, will_id, cursor, limit)
     }
 
+    /// Returns up to `limit` compact transition headers (`seq`, `from_status`,
+    /// `to_status`) for `will_id` after the exclusive u64 sequence cursor (#472).
+    pub fn get_will_history_headers_page(
+        env: Env,
+        will_id: u64,
+        cursor: Option<u64>,
+        limit: u32,
+    ) -> Vec<WillStatusTransitionHeader> {
+        storage::paginate_history_headers(&env, will_id, cursor, limit)
+    }
+
     /// Returns the retained-history bounds for `will_id` (#304).
     ///
     /// Clients paging the audit trail with [`Self::get_will_history_page`] or
@@ -5853,6 +5882,60 @@ impl WillContract {
         }
         storage::extend_will_ttl(&env, will_id);
         storage::bump_instance_ttl(&env);
+    }
+
+    /// Renews persistent storage TTL for up to [`BATCH_MAX`] archived wills
+    /// and/or live `Released` wills with unclaimed hashed-beneficiary reserves (#456).
+    ///
+    /// Each request specifies a `will_id` and an explicit [`RentRenewalKind`].
+    /// Entries are processed independently: missing records, non-`Released`
+    /// live wills, and fully discharged `Released` wills (no unclaimed hashed
+    /// reserves) are skipped without aborting the batch.
+    ///
+    /// Returns the subset of requests whose TTL was renewed.
+    ///
+    /// # Panics
+    /// - [`WillError::BatchTooLarge`] if `requests.len()` exceeds [`BATCH_MAX`].
+    pub fn batch_renew_rent(
+        env: Env,
+        requests: Vec<RentRenewalRequest>,
+    ) -> Vec<RentRenewalRequest> {
+        if requests.len() > BATCH_MAX {
+            panic_with_error!(&env, WillError::BatchTooLarge);
+        }
+
+        let mut renewed = Vec::new(&env);
+        let mut any_live_renewed = false;
+
+        for req in requests.iter() {
+            match req.kind {
+                RentRenewalKind::ArchivedWill => {
+                    if storage::extend_archived_will_ttl(&env, req.will_id).is_ok() {
+                        renewed.push_back(req);
+                    }
+                }
+                RentRenewalKind::ReleasedReserve => {
+                    let Ok(will) = storage::load_will(&env, req.will_id) else {
+                        continue;
+                    };
+                    if will.status != WillStatus::Released
+                        || unclaimed_hashed_bps(&will.hashed_beneficiaries) == 0
+                    {
+                        continue;
+                    }
+                    if storage::extend_will_ttl(&env, req.will_id).is_ok() {
+                        any_live_renewed = true;
+                        renewed.push_back(req);
+                    }
+                }
+            }
+        }
+
+        if any_live_renewed {
+            storage::bump_instance_ttl(&env);
+        }
+
+        renewed
     }
 
     // -----------------------------------------------------------------------
@@ -6473,7 +6556,6 @@ impl WillContract {
         let unclaimed_bps = unclaimed_hashed_bps(&will.hashed_beneficiaries) as i128;
         let mut transfer_plan: Vec<(Address, i128)> = Vec::new(&env);
         let mut updated_balances: Map<Address, i128> = Map::new(&env);
-        let mut primary_share: i128 = 0;
         for (token_addr, total) in will.balances.iter() {
             let share = if total == 0 || hb.percentage == 0 {
                 0
@@ -6487,9 +6569,6 @@ impl WillContract {
                 // token (#497) -- otherwise a secondary token's locked total
                 // would stay inflated forever after a hashed-beneficiary claim.
                 storage::adjust_locked_value(&env, &token_addr, -share);
-            }
-            if token_addr == will.token {
-                primary_share = share;
             }
             updated_balances.set(token_addr, total - share);
         }
@@ -6530,20 +6609,23 @@ impl WillContract {
         // `redirect_failed_payout`) instead, exactly as `distribute` does for
         // visible beneficiaries (#18, #459).
         let contract_address = env.current_contract_address();
-        for (token_addr, share) in transfer_plan.iter() {
-            if share > 0 {
-                pay_or_record_failure(
-                    &env,
-                    &token_addr,
-                    &contract_address,
-                    &claimant,
-                    share,
-                    will_id,
-                );
+        if transfer_plan.is_empty() {
+            events::hashed_claimed(&env, will_id, &will.token, &claimant, 0);
+        } else {
+            for (token_addr, share) in transfer_plan.iter() {
+                if share > 0 {
+                    pay_or_record_failure(
+                        &env,
+                        &token_addr,
+                        &contract_address,
+                        &claimant,
+                        share,
+                        will_id,
+                    );
+                    events::hashed_claimed(&env, will_id, &token_addr, &claimant, share);
+                }
             }
         }
-
-        events::hashed_claimed(&env, will_id, &claimant, primary_share);
     }
 }
 
@@ -6610,6 +6692,128 @@ fn load_owned(env: &Env, will_id: u64, owner: &Address) -> Will {
         panic_with_error!(env, WillError::NotOwner);
     }
     will
+}
+
+/// Computes the SHA-256 digest of a will's current guardian configuration
+/// (threshold, last-updated timestamp, and ordered `(address, weight)` specs).
+fn compute_guardian_config_digest(env: &Env, will: &Will) -> BytesN<32> {
+    let mut specs: Vec<GuardianSpec> = Vec::new(env);
+    for g in will.guardians.iter() {
+        specs.push_back(GuardianSpec {
+            address: g.address,
+            weight: g.weight,
+        });
+    }
+    let mut payload = Bytes::new(env);
+    payload.append(&will.guardian_threshold.to_xdr(env));
+    payload.append(&will.guardian_list_updated_at.to_xdr(env));
+    payload.append(&specs.to_xdr(env));
+    env.crypto().sha256(&payload).into()
+}
+
+/// Validates and applies a weighted guardian list replacement to an `Active`
+/// will, resetting votes/consent and updating `guardian_list_updated_at`.
+fn apply_update_guardians_weighted(
+    env: &Env,
+    will: &mut Will,
+    owner: &Address,
+    guardians: Vec<GuardianSpec>,
+    guardian_threshold: Option<u32>,
+) {
+    let mut addrs: Vec<Address> = Vec::new(env);
+    for g in guardians.iter() {
+        addrs.push_back(g.address.clone());
+    }
+    assert_valid_guardians(env, owner, &addrs);
+    assert_no_guardian_cancel_in_flight(env, will);
+
+    let threshold = guardian_threshold.unwrap_or(will.guardian_threshold);
+    if !guardians.is_empty() {
+        let mut total_weight: u32 = 0;
+        for g in guardians.iter() {
+            if g.weight == 0 || g.weight > MAX_GUARDIAN_WEIGHT {
+                panic_with_error!(env, WillError::InvalidGuardianThreshold);
+            }
+            match total_weight.checked_add(g.weight) {
+                Some(sum) => total_weight = sum,
+                None => panic_with_error!(env, WillError::InvalidGuardianThreshold),
+            }
+        }
+        let threshold_range = 1..=total_weight;
+        if !threshold_range.contains(&threshold) {
+            panic_with_error!(env, WillError::InvalidGuardianThreshold);
+        }
+    }
+
+    let now = env.ledger().timestamp();
+    storage::reset_guardian_votes(env, will);
+    storage::reset_guardian_cancel_votes(env, will);
+    let mut guardian_structs: Vec<Guardian> = Vec::new(env);
+    for g in guardians.iter() {
+        guardian_structs.push_back(Guardian {
+            address: g.address,
+            weight: g.weight,
+            consent: GuardianConsent::Pending,
+        });
+    }
+    will.guardians = guardian_structs;
+    will.guardian_threshold = threshold;
+    will.guardian_votes = 0;
+    will.guardian_vote_weight = 0;
+    will.guardian_cancel_votes = 0;
+    will.guardian_cancel_vote_weight = 0;
+    will.guardian_list_updated_at = now;
+    let will_id = will.id;
+    storage::save_will(env, will);
+
+    events::guardians_updated(env, will_id, owner, &will.guardians);
+}
+
+/// Validates and applies check-in / grace period updates to an `Active` will.
+fn apply_period_update(
+    env: &Env,
+    will_id: u64,
+    owner: &Address,
+    checkin_period_days: Option<u64>,
+    grace_period_days: Option<u64>,
+) {
+    let mut will = load_owned(env, will_id, owner);
+    assert_status(env, &will, WillStatus::Active, WillError::WillNotActive);
+
+    if let Some(new_checkin) = checkin_period_days {
+        let valid = 1..=MAX_PERIOD_DAYS;
+        if !valid.contains(&new_checkin) {
+            panic_with_error!(env, WillError::InvalidPeriod);
+        }
+        will.checkin_period_days = new_checkin;
+    }
+
+    if let Some(new_grace) = grace_period_days {
+        let valid = 1..=MAX_PERIOD_DAYS;
+        if !valid.contains(&new_grace) {
+            panic_with_error!(env, WillError::InvalidPeriod);
+        }
+        will.grace_period_days = new_grace;
+    }
+
+    // Reset last_checkin to now so the new periods apply from this moment,
+    // preventing retroactive expiration if the owner reduces the period below
+    // the already elapsed time (#15, #33).
+    let now = env.ledger().timestamp();
+    will.last_checkin = now;
+    let period_seconds = checked_days_to_seconds(env, will.checkin_period_days);
+    let calculated_deadline = checked_add_timestamp(env, now, period_seconds);
+    let next_deadline = core::cmp::max(calculated_deadline, checked_add_timestamp(env, now, 1));
+    storage::save_will(env, &will);
+
+    events::periods_updated(
+        env,
+        will_id,
+        owner,
+        will.checkin_period_days,
+        will.grace_period_days,
+        next_deadline,
+    );
 }
 
 /// Asserts a will is in the `expected` status, panicking with `err` otherwise.

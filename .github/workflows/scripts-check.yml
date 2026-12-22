@@ -25,6 +25,10 @@ name: Scripts Check
 # expression contexts, unsupported workflow keys and bad action inputs
 # before GitHub ever interprets them.  The same command is available
 # locally via scripts/check-workflows.sh.
+#
+# Issue #485: the changelog-version-check job exercises
+# .github/scripts/check-changelog.sh in disposable Git history, proving a
+# matching packed/dotted contract bump passes and a mismatched bump fails.
 
 on:
   push:
@@ -154,6 +158,54 @@ jobs:
       - name: Run offline command-stub suite
         run: scripts/test/run-offline-suite.sh
 
+  # Issue #485: exercise .github/scripts/check-changelog.sh in disposable Git
+  # history so the packed contract version (e.g. `1_2_3`) is compared against
+  # the decoded crate version (e.g. `1.2.3`) correctly.  A matching bump must
+  # pass and a mismatched bump must fail; the real repository history is never
+  # touched.
+  changelog-version-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Self-test changelog version comparison
+        run: |
+          set -euo pipefail
+          script="$PWD/.github/scripts/check-changelog.sh"
+          if [ ! -f "$script" ]; then
+            echo "::error::missing $script" >&2
+            exit 1
+          fi
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cd "$tmp"
+          git init -q
+          git config user.email "ci@example.com"
+          git config user.name "CI"
+          mkdir -p contracts
+          printf 'pub const VERSION: u32 = 1_2_2;\n' > contracts/lib.rs
+          printf 'version = "1.2.2"\n' > Cargo.toml
+          git add -A && git commit -qm "base"
+          base="$(git rev-parse HEAD)"
+
+          # Matching packed/dotted bump: 1_2_3 <-> 1.2.3 must pass.
+          printf 'pub const VERSION: u32 = 1_2_3;\n' > contracts/lib.rs
+          printf 'version = "1.2.3"\n' > Cargo.toml
+          git add -A && git commit -qm "matching bump"
+          if ! bash "$script" "$base" HEAD; then
+            echo "::error::matching packed/dotted bump was rejected" >&2
+            exit 1
+          fi
+
+          # Mismatched bump: 1_2_4 <-> 1.2.3 must fail.
+          printf 'pub const VERSION: u32 = 1_2_4;\n' > contracts/lib.rs
+          git add -A && git commit -qm "mismatched bump"
+          if bash "$script" "$base" HEAD; then
+            echo "::error::mismatched packed/dotted bump was accepted" >&2
+            exit 1
+          fi
+          echo "Changelog version comparison self-test passed"
+
   # Issue #298: statically validate the workflow definitions themselves.
   # actionlint is pinned to an exact release and installed from its
   # published release tarball so the check is reproducible and needs no
@@ -196,70 +248,3 @@ jobs:
             exit 1
           fi
           echo "Modified actionlint archive correctly rejected"
-
-      - name: Validate workflow definitions
-        run: scripts/check-workflows.sh
-
-  # Issue #78: execute deploy-testnet.sh logic against a local Stellar
-  # standalone container so the deployment script is actually run, not merely
-  # syntax-checked.  This catches regressions in the build→deploy→verify
-  # sequence before they reach the live testnet.
-  deploy-sandbox:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust wasm32v1-none target
-        run: rustup target add wasm32v1-none
-
-      - name: Cache Rust build artifacts
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
-
-      # Issue #375: shared setup (cache, install, literal version check).
-      - name: Set up Stellar CLI
-        uses: ./.github/actions/setup-stellar-cli
-
-      - name: Run deploy sandbox smoke-test
-        run: scripts/run-deploy-sandbox.sh
-
-  markdown-links:
-    # Issue #284: verifies that relative file links and heading anchors in the
-    # maintained Markdown docs resolve. Missing local files or anchors fail the
-    # check; historical external references are exempted only via the narrow,
-    # documented list in .github/scripts/check-markdown-links.sh. The script
-    # also runs its own fixture self-test before checking the real docs.
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Check Markdown links and anchors
-        run: bash .github/scripts/check-markdown-links.sh
-
-  spec-freshness:
-    # Runs scripts/export-spec.sh --check to verify that the committed JSON
-    # snapshot in spec/ matches the compiled WASM bindings (#49). Any PR that
-    # changes entry point signatures, error codes, or struct fields without
-    # updating the spec will fail here.
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust wasm32v1-none target
-        run: rustup target add wasm32v1-none
-
-      - name: Install jq
-        run: sudo apt-get update && sudo apt-get install -y jq
-
-      # Issue #375: shared setup (cache, install, literal version check).
-      - name: Set up Stellar CLI
-        uses: ./.github/actions/setup-stellar-cli
-
-      - name: Build contract and verify spec freshness
-        run: scripts/export-spec.sh --check

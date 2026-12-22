@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/schemas/deployment-record.schema.json",
+  "title": "DeploymentRecord",
+  "description": "Schema for checked-in testnet deployment records produced by scripts/deploy-testnet.sh.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["rpcUrl", "deployedAt", "wasmHash", "provenance"],
+  "properties": {
+    "rpcUrl": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https?://[^\\s]+$",
+      "description": "RPC endpoint the deployment was published to."
+    },
+    "deployedAt": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$",
+      "description": "ISO-8601 UTC timestamp of the deployment; malformed dates are rejected."
+    },
+    "wasmHash": {
+      "$ref": "#/$defs/sha256Hash",
+      "description": "SHA-256 hash of the deployed wasm artifact."
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["wasmHash", "sourceCommit", "builtAt"],
+      "properties": {
+        "wasmHash": {
+          "$ref": "#/$defs/sha256Hash",
+          "description": "Hash recorded by the build provenance; must match the top-level wasmHash."
+        },
+        "sourceCommit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$",
+          "description": "Git commit the artifact was built from."
+        },
+        "builtAt": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$",
+          "description": "ISO-8601 UTC timestamp of the build."
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "description": "Nested provenance hash must be consistent with the top-level wasmHash.",
+      "properties": {
+        "wasmHash": { "type": "string" },
+        "provenance": {
+          "type": "object",
+          "properties": { "wasmHash": { "type": "string" } }
+        }
+      },
+      "if": {
+        "required": ["wasmHash", "provenance"],
+        "properties": {
+          "provenance": { "required": ["wasmHash"] }
+        }
+      },
+      "then": {
+        "$comment": "Enforced by the validator: provenance.wasmHash === wasmHash"
+      }
+    }
+  ],
+  "$defs": {
+    "sha256Hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Lowercase hex-encoded SHA-256 digest."
+    }
+  }
+}

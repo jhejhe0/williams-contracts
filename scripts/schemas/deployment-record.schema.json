@@ -1,0 +1,76 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://handsoff.dev/schemas/deployment-record.schema.json",
+  "title": "Deployment Record",
+  "description": "Schema for checked-in testnet deployment records produced by scripts/deploy-testnet.sh.",
+  "type": "object",
+  "required": ["rpcUrl", "deployedAt", "wasmHash", "provenance"],
+  "additionalProperties": false,
+  "properties": {
+    "rpcUrl": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https?://[^\\s]+$",
+      "description": "RPC endpoint used for the deployment."
+    },
+    "deployedAt": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?(Z|[+-]\\d{2}:\\d{2})$",
+      "description": "ISO-8601 UTC timestamp of the deployment."
+    },
+    "wasmHash": {
+      "$ref": "#/definitions/hash",
+      "description": "SHA-256 hash of the deployed wasm artifact."
+    },
+    "provenance": {
+      "type": "object",
+      "required": ["wasmHash"],
+      "additionalProperties": true,
+      "properties": {
+        "wasmHash": {
+          "$ref": "#/definitions/hash",
+          "description": "Nested hash that must match the top-level wasmHash."
+        },
+        "sourceHash": {
+          "$ref": "#/definitions/hash"
+        },
+        "commit": {
+          "type": "string",
+          "minLength": 7,
+          "pattern": "^[0-9a-fA-F]{7,40}$"
+        }
+      }
+    }
+  },
+  "definitions": {
+    "hash": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{64}$",
+      "description": "Hex-encoded SHA-256 digest."
+    }
+  },
+  "allOf": [
+    {
+      "$comment": "Reject records whose nested provenance hash disagrees with the top-level wasmHash.",
+      "if": {
+        "required": ["wasmHash", "provenance"],
+        "properties": {
+          "provenance": {
+            "type": "object",
+            "required": ["wasmHash"]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "wasmHash": {
+            "const": {
+              "$data": "1/provenance/wasmHash"
+            }
+          }
+        }
+      }
+    }
+  ]
+}

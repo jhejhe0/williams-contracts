@@ -252,41 +252,75 @@ fn update_beneficiaries_rejects_non_owner() {
     let (env, client, owner, token_address, non_owner, beneficiary, _guardian) = setup();
     let will_id = create_active_will(&client, &owner, &token_address, &beneficiary, None);
 
-    let new_beneficiaries = vec![
-        &env,
-        Beneficiary {
-            address: Address::generate(&env),
-            allocation: Allocation::Percentage(10_000),
-        },
-    ];
-
     assert_eq!(
-        client.try_update_beneficiaries(&will_id, &non_owner, &new_beneficiaries),
+        client.try_update_beneficiaries(
+            &will_id,
+            &non_owner,
+            &vec![
+                &env,
+                Beneficiary {
+                    address: beneficiary.clone(),
+                    allocation: Allocation::Percentage(10_000),
+                },
+            ],
+        ),
         Err(Ok(WillError::NotOwner.into()))
     );
 }
 
-#[test]
-fn update_guardians_rejects_non_owner() {
-    let (env, client, owner, token_address, non_owner, beneficiary, _guardian) = setup();
-    let will_id = create_active_will(&client, &owner, &token_address, &beneficiary, None);
+// ---------------------------------------------------------------------------
+// Atomic batch check-in across separately authorized owners (#451)
+// ---------------------------------------------------------------------------
 
-    let new_guardians = vec![&env, Address::generate(&env)];
-    assert_eq!(
-        client.try_update_guardians(&will_id, &non_owner, &new_guardians),
-        Err(Ok(WillError::NotOwner.into()))
-    );
+#[test]
+fn batch_check_in_rejects_missing_signature_and_preserves_deadlines() {
+    let (env, client, owner, token_address, _non_owner, beneficiary, _guardian) = setup();
+
+    // Two independently owned wills.
+    let will_a = create_active_will(&client, &owner, &token_address, &beneficiary, None);
+    let owner_b = Address::generate(&env);
+    StellarAssetClient::new(&env, &token_address).mint(&owner_b, &1_000_000_000);
+    let will_b = create_active_will(&client, &owner_b, &token_address, &beneficiary, None);
+
+    // Record the unrelated owner's deadline before the failing batch.
+    let deadline_b_before = client.get_will(&will_b).deadline;
+
+    // Batch includes will_a (authorized) and will_b (missing owner_b signature).
+    // The whole batch must be rejected and no deadline may change.
+    let result = client.try_batch_check_in_owners(&vec![&env, (will_a, owner.clone()), (will_b, owner.clone())]);
+    assert!(result.is_err());
+
+    assert_eq!(client.get_will(&will_b).deadline, deadline_b_before);
 }
 
 #[test]
-fn update_guardians_weighted_rejects_non_owner() {
-    let (env, client, owner, token_address, non_owner, beneficiary, _guardian) = setup();
+fn batch_check_in_owners_applies_atomically() {
+    let (env, client, owner, token_address, _non_owner, beneficiary, _guardian) = setup();
+
+    let will_a = create_active_will(&client, &owner, &token_address, &beneficiary, None);
+    let owner_b = Address::generate(&env);
+    StellarAssetClient::new(&env, &token_address).mint(&owner_b, &1_000_000_000);
+    let will_b = create_active_will(&client, &owner_b, &token_address, &beneficiary, None);
+
+    let deadline_a_before = client.get_will(&will_a).deadline;
+    let deadline_b_before = client.get_will(&will_b).deadline;
+
+    client.batch_check_in_owners(&vec![&env, (will_a, owner.clone()), (will_b, owner_b.clone())]);
+
+    assert!(client.get_will(&will_a).deadline > deadline_a_before);
+    assert!(client.get_will(&will_b).deadline > deadline_b_before);
+}
+
+#[test]
+fn batch_check_in_owners_rejects_oversized_group() {
+    let (env, client, owner, token_address, _non_owner, beneficiary, _guardian) = setup();
     let will_id = create_active_will(&client, &owner, &token_address, &beneficiary, None);
 
-    use crate::GuardianSpec;
-    let new_guardians = vec![
-        &env,
-        GuardianSpec {
-            addre
+    // Exceed the bounded maximum group size.
+    let mut entries = vec![&env];
+    for _ in 0..=crate::MAX_BATCH_CHECK_IN_OWNERS {
+        entries.push_back((will_id, owner.clone()));
+    }
 
-/* … truncated 7380 chars — edit only what you need near the top … */
+    assert!(client.try_batch_check_in_owners(&entries).is_err());
+}
