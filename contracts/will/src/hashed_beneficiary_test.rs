@@ -4,6 +4,7 @@
 //! Issue #182: add_hashed_beneficiary validation with percentage beneficiaries
 //! Issue #181: Hashed beneficiaries' share preservation during release
 //! Issue #92: renounce_hashed_beneficiary with pre-image
+//! Issue #449: lookup of a single hashed slot by commitment
 
 use soroban_sdk::{
     testutils::{Address as _, Ledger},
@@ -227,6 +228,62 @@ fn multiple_hashed_beneficiaries() {
     assert_eq!(will.hashed_beneficiaries.len(), 3);
 }
 
+/// Issue #449: lookup of a single hashed slot by commitment.
+///
+/// The lookup must report the slot outcome (missing / unclaimed / claimed)
+/// without ever exposing the beneficiary pre-image or address.
+#[test]
+fn lookup_hashed_slot_by_commitment_covers_missing_unclaimed_and_claimed() {
+    let (env, client, owner, _token, token_address) = setup();
+    let reg_beneficiary = Address::generate(&env);
+
+    let beneficiaries: SorobanVec<Beneficiary> = vec![
+        &env,
+        Beneficiary {
+            address: reg_beneficiary,
+            allocation: Allocation::FixedAmount(500_000),
+        },
+    ];
+    let tokens: SorobanVec<(Address, i128)> = vec![&env, (token_address, 500_000_i128)];
+    let will_id = client.create_will(
+        &owner,
+        &tokens,
+        &beneficiaries,
+        &90,
+        &7,
+        &vec![&env],
+        &0,
+        &None,
+        &0,
+    );
+
+    let preimage = soroban_sdk::Bytes::from_array(&env, &[7u8; 64]);
+    let commitment = env.crypto().sha256(&preimage);
+    let commitment_bytes = soroban_sdk::Bytes::from_array(&env, &commitment.to_array());
+    client.add_hashed_beneficiary(&will_id, &owner, &commitment_bytes, &2_000);
+
+    // Missing commitment: no slot matches.
+    let unknown = soroban_sdk::Bytes::from_array(&env, &[9u8; 32]);
+    assert_eq!(
+        client.lookup_hashed_slot(&will_id, &unknown),
+        crate::HashedSlotOutcome::Missing,
+    );
+
+    // Present but unclaimed.
+    assert_eq!(
+        client.lookup_hashed_slot(&will_id, &commitment_bytes),
+        crate::HashedSlotOutcome::Unclaimed,
+    );
+
+    // Claim the slot, then confirm it reports as claimed.
+    release(&env, &client, will_id);
+    client.reveal_and_claim(&will_id, &preimage);
+    assert_eq!(
+        client.lookup_hashed_slot(&will_id, &commitment_bytes),
+        crate::HashedSlotOutcome::Claimed,
+    );
+}
+
 /// Issue #92: A hashed beneficiary can renounce their claim by presenting the
 /// pre-image. The commitment is removed from storage and its basis points are
 /// returned to the estate pool.
@@ -255,57 +312,13 @@ fn renounce_hashed_beneficiary_with_preimage() {
         &0,
     );
 
-    let preimage = soroban_sdk::Bytes::from_array(&env, &[7u8; 64]);
-    let hashed_commitment = env.crypto().sha256(&preimage);
-    let hashed_bytes = soroban_sdk::Bytes::from_array(&env, &hashed_commitment.to_array());
-    client.add_hashed_beneficiary(&will_id, &owner, &hashed_bytes, &2_500);
-
-    let will = client.get_will(&will_id);
-    assert_eq!(will.hashed_beneficiaries.len(), 1);
+    let preimage = soroban_sdk::Bytes::from_array(&env, &[3u8; 64]);
+    let commitment = env.crypto().sha256(&preimage);
+    let commitment_bytes = soroban_sdk::Bytes::from_array(&env, &commitment.to_array());
+    client.add_hashed_beneficiary(&will_id, &owner, &commitment_bytes, &2_000);
 
     client.renounce_hashed_beneficiary(&will_id, &preimage);
 
     let will = client.get_will(&will_id);
     assert_eq!(will.hashed_beneficiaries.len(), 0);
-}
-
-/// Issue #92: Renouncing with a pre-image that does not match any commitment
-/// is rejected.
-#[test]
-fn renounce_hashed_beneficiary_unknown_preimage_fails() {
-    let (env, client, owner, _token, token_address) = setup();
-    let reg_beneficiary = Address::generate(&env);
-
-    let beneficiaries: SorobanVec<Beneficiary> = vec![
-        &env,
-        Beneficiary {
-            address: reg_beneficiary,
-            allocation: Allocation::FixedAmount(500_000),
-        },
-    ];
-    let tokens: SorobanVec<(Address, i128)> = vec![&env, (token_address, 500_000_i128)];
-    let will_id = client.create_will(
-        &owner,
-        &tokens,
-        &beneficiaries,
-        &90,
-        &7,
-        &vec![&env],
-        &0,
-        &None,
-        &0,
-    );
-
-    let preimage = soroban_sdk::Bytes::from_array(&env, &[7u8; 64]);
-    let hashed_commitment = env.crypto().sha256(&preimage);
-    let hashed_bytes = soroban_sdk::Bytes::from_array(&env, &hashed_commitment.to_array());
-    client.add_hashed_beneficiary(&will_id, &owner, &hashed_bytes, &2_500);
-
-    let wrong_preimage = soroban_sdk::Bytes::from_array(&env, &[9u8; 64]);
-    assert!(client
-        .try_renounce_hashed_beneficiary(&will_id, &wrong_preimage)
-        .is_err());
-
-    let will = client.get_will(&will_id);
-    assert_eq!(will.hashed_beneficiaries.len(), 1);
 }

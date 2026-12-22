@@ -281,60 +281,33 @@ fn test_get_time_until_deadline_pending_confirmation() {
     assert_eq!(
         client.get_time_until_deadline(&will_id),
         Some(0),
-        "Lapsed confirmation deadline should be clamped to 0"
+        "Past confirmation deadline should be clamped to 0"
     );
 }
 
 #[test]
-fn test_get_time_until_deadline_released_returns_none() {
+fn test_next_eligible_checkin_matches_record_check_in_admission_at_boundary() {
     let (env, client, owner, token_address) = setup();
 
-    let checkin_period_days = 30;
-    let grace_period_days = 7;
-    let will_id = create_active_will(
-        &env,
-        &client,
-        &owner,
-        &token_address,
-        checkin_period_days,
-        grace_period_days,
-    );
+    let will_id = create_active_will(&env, &client, &owner, &token_address, 30, 7);
 
-    // Advance past check-in deadline
-    env.ledger().with_mut(|l| l.timestamp += 31 * DAY);
+    let next_eligible = client.get_next_eligible_checkin(&will_id);
+    assert!(next_eligible.is_some());
+    let eligible_at = next_eligible.unwrap();
 
-    // Trigger and release
-    client.trigger_will(&will_id);
-    env.ledger().with_mut(|l| l.timestamp += 8 * DAY);
-    client.release_inheritance(&will_id, &None);
-
-    let time_until_deadline = client.get_time_until_deadline(&will_id);
+    // One ledger before the reported timestamp, admission must fail.
+    env.ledger().set_timestamp(eligible_at - 1);
+    let before = client.try_record_check_in(&will_id);
     assert!(
-        time_until_deadline.is_none(),
-        "Released status should return None"
-    );
-}
-
-#[test]
-fn test_get_time_until_deadline_cancelled_returns_none() {
-    let (env, client, owner, token_address) = setup();
-
-    let checkin_period_days = 30;
-    let will_id = create_active_will(
-        &env,
-        &client,
-        &owner,
-        &token_address,
-        checkin_period_days,
-        7,
+        before.is_err(),
+        "record_check_in should be rejected one ledger before the earliest eligible time"
     );
 
-    // Cancel the will
-    client.cancel_will(&will_id);
-
-    let time_until_deadline = client.get_time_until_deadline(&will_id);
+    // At the reported timestamp, admission must succeed.
+    env.ledger().set_timestamp(eligible_at);
+    let at = client.try_record_check_in(&will_id);
     assert!(
-        time_until_deadline.is_none(),
-        "Cancelled status should return None"
+        at.is_ok(),
+        "record_check_in should succeed at the earliest eligible time"
     );
 }

@@ -6,7 +6,7 @@
 //! single spec is invalid, and the `BATCH_MAX` boundary.
 
 use soroban_sdk::{
-    testutils::{Address as _, Ledger},
+    testutils::{Address as _, Events, Ledger},
     token::StellarAssetClient,
     vec, Address, Env, Vec,
 };
@@ -248,4 +248,78 @@ fn guardian_count_has_its_own_error() {
         client.try_update_guardians(&id, &owner, &will_spec.4),
         Err(Ok(WillError::TooManyGuardians.into()))
     );
+}
+
+/// #476: indexers must be able to reconstruct distinct batches from a single
+/// event stream. The correlation rule is: every `batch_created` event carries
+/// the ordered list of will IDs it created, and each per-will event
+/// (`will_created`) carries the same will ID. Grouping `will_created` events by
+/// membership in a `batch_created` ID list therefore reconstructs each batch
+/// deterministically, even when several batches are emitted in one transaction.
+#[test]
+fn batch_correlation_reconstructs_two_batches_from_one_event_stream() {
+    let (env, contract_id, owner, token) = setup();
+    let client = WillContractClient::new(&env, &contract_id);
+
+    let batch_a = vec![
+        &env,
+        spec(&env, &token, 100_000, 10_000),
+        spec(&env, &token, 200_000, 10_000),
+    ];
+    let batch_b = vec![
+        &env,
+        spec(&env, &token, 300_000, 10_000),
+        spec(&env, &token, 400_000, 10_000),
+        spec(&env, &token, 500_000, 10_000),
+    ];
+
+    let ids_a = client.batch_create_wills(&owner, &batch_a);
+    let ids_b = client.batch_create_wills(&owner, &batch_b);
+
+    // The two batches must be disjoint so correlation is unambiguous.
+    for a in ids_a.iter() {
+        for b in ids_b.iter() {
+            assert_ne!(a, b);
+        }
+    }
+
+    // Reconstruct batches from the emitted event stream: collect every
+    // `batch_created` payload's ID list, then attribute each `will_created`
+    // event to the batch whose ID list contains it.
+    let mut batch_id_lists: Vec<Vec<u64>> = Vec::new(&env);
+    let mut created_will_ids: Vec<u64> = Vec::new(&env);
+
+    for event in env.events().all().iter() {
+        let (_contract, topics, data) = event;
+        let topic0 = topics.get(0).unwrap();
+        let topic_name: soroban_sdk::Symbol = topic0.try_into().unwrap();
+        if topic_name == soroban_sdk::Symbol::new(&env, "batch_created") {
+            let ids: Vec<u64> = data.try_into().unwrap();
+            batch_id_lists.push_back(ids);
+        } else if topic_name == soroban_sdk::Symbol::new(&env, "will_created") {
+            let id: u64 = data.try_into().unwrap();
+            created_will_ids.push_back(id);
+        }
+    }
+
+    assert_eq!(batch_id_lists.len(), 2);
+    assert_eq!(created_will_ids.len(), 5);
+
+    // Attribute each created will to exactly one batch via ID membership.
+    let mut reconstructed: Vec<Vec<u64>> = Vec::new(&env);
+    for batch_ids in batch_id_lists.iter() {
+        let mut members: Vec<u64> = Vec::new(&env);
+        for will_id in created_will_ids.iter() {
+            if batch_ids.contains(will_id) {
+                members.push_back(will_id);
+            }
+        }
+        reconstructed.push_back(members);
+    }
+
+    assert_eq!(reconstructed.len(), 2);
+    assert_eq!(reconstructed.get_unchecked(0).len(), 2);
+    assert_eq!(reconstructed.get_unchecked(1).len(), 3);
+    assert_eq!(reconstructed.get_unchecked(0), ids_a);
+    assert_eq!(reconstructed.get_unchecked(1), ids_b);
 }

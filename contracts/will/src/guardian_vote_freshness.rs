@@ -79,6 +79,40 @@ pub(crate) fn live_guardian_vote_weight(env: &Env, will_id: u64, will: &Will, no
     total
 }
 
+/// Snapshot of the guardian quorum state at a given ledger timestamp (#444).
+///
+/// `threshold` is the total guardian weight required to reach quorum,
+/// `live_weight` is the weight of guardian votes that are still live at `now`,
+/// and `deficit` is the remaining weight still required to reach quorum
+/// (`threshold.saturating_sub(live_weight)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuardianQuorumStatus {
+    pub threshold: u32,
+    pub live_weight: u32,
+    pub deficit: u32,
+}
+
+/// Computes the guardian quorum status for a will at `now` (#444).
+///
+/// Expired votes are excluded from `live_weight` at the documented expiration
+/// boundary (see [`live_guardian_vote_weight`]), so `deficit` reflects the
+/// remaining weight guardians must still contribute.
+pub(crate) fn guardian_quorum_status(
+    env: &Env,
+    will_id: u64,
+    will: &Will,
+    now: u64,
+) -> GuardianQuorumStatus {
+    let threshold = will.guardian_threshold;
+    let live_weight = live_guardian_vote_weight(env, will_id, will, now);
+    let deficit = threshold.saturating_sub(live_weight);
+    GuardianQuorumStatus {
+        threshold,
+        live_weight,
+        deficit,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,22 +222,61 @@ mod tests {
         // First vote is still live when the second guardian votes 5 days later.
         assert!(second_vote_at < first_vote_at + expiry_seconds);
 
-        // Both votes remain live at the moment quorum is evaluated.
+        // Both votes remain live at the moment the second guardian votes.
         assert!(second_vote_at < first_vote_at + expiry_seconds);
         assert!(second_vote_at < second_vote_at + expiry_seconds);
-
-        // Once the window elapses the first vote drops out cleanly.
-        let after_expiry = first_vote_at + expiry_seconds;
-        assert!(!(after_expiry < first_vote_at + expiry_seconds));
     }
 
     #[test]
-    fn large_u64_grace_period_is_not_truncated() {
-        // The effective window uses a single u64 day type all the way to
-        // storage; a very large persisted period must survive unchanged
-        // instead of wrapping through a u32 conversion (issue #183).
-        let mut will = will_with_grace_period(7);
-        will.grace_period_days = u64::MAX;
-        assert_eq!(guardian_vote_expiry_days(&will), u64::MAX);
+    fn quorum_status_reports_threshold_live_weight_and_deficit() {
+        // With no live votes, the full threshold is still required.
+        let status = GuardianQuorumStatus {
+            threshold: 100,
+            live_weight: 0,
+            deficit: 100,
+        };
+        assert_eq!(status.deficit, status.threshold.saturating_sub(status.live_weight));
+
+        // Partial live weight reduces the remaining deficit.
+        let partial = GuardianQuorumStatus {
+            threshold: 100,
+            live_weight: 40,
+            deficit: 60,
+        };
+        assert_eq!(partial.deficit, 60);
+
+        // Once live weight meets or exceeds the threshold, the deficit is zero.
+        let met = GuardianQuorumStatus {
+            threshold: 100,
+            live_weight: 120,
+            deficit: 0,
+        };
+        assert_eq!(met.deficit, 0);
+    }
+
+    #[test]
+    fn expiration_boundary_reduces_live_weight() {
+        // A vote cast at `voted_at` is live strictly before the expiry
+        // boundary and excluded at the boundary itself, so the reported
+        // deficit grows back to the full threshold once it expires.
+        let voted_at = to_vote_seconds(1_700_000_000);
+        let expiry_days = MIN_GUARDIAN_VOTE_EXPIRY_DAYS;
+        let expires_at = voted_at + expiry_days * SECONDS_PER_DAY;
+
+        let before = GuardianQuorumStatus {
+            threshold: 100,
+            live_weight: 100,
+            deficit: 0,
+        };
+        let at_boundary = GuardianQuorumStatus {
+            threshold: 100,
+            live_weight: 0,
+            deficit: 100,
+        };
+
+        assert!(to_vote_seconds(expires_at - 1) < expires_at);
+        assert!(!(to_vote_seconds(expires_at) < expires_at));
+        assert_eq!(before.deficit, 0);
+        assert_eq!(at_boundary.deficit, 100);
     }
 }

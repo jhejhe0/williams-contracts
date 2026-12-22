@@ -240,9 +240,66 @@ fn update_beneficiaries_rejected_after_trigger() {
             },
         ],
     );
+    assert!(result.is_err());
+}
 
-    assert!(
-        result.is_err(),
-        "update_beneficiaries must be rejected after trigger"
+/// Issue #468: a bounded repair for beneficiary discovery entries.
+///
+/// `remove_beneficiary_index` and `index_by_beneficiary` maintain derived
+/// data separately from the canonical beneficiary list. This test verifies
+/// that requested discovery entries are checked against the live will's
+/// canonical beneficiary list, that only mismatched entries are repaired,
+/// and that repeated repair runs are idempotent.
+#[test]
+fn repair_beneficiary_discovery_entries_is_bounded_and_idempotent() {
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_timestamp(1_700_000_000);
+
+    let owner = Address::generate(&env);
+    let sac = env.register_stellar_asset_contract_v2(owner.clone());
+    let token_address = sac.address();
+    StellarAssetClient::new(&env, &token_address).mint(&owner, &1_000_000);
+    let _token = TokenClient::new(&env, &token_address);
+
+    let contract_id = env.register(WillContract, ());
+    let client = WillContractClient::new(&env, &contract_id);
+
+    let beneficiary = Address::generate(&env);
+    let stale = Address::generate(&env);
+
+    let will_id = client.create_will(
+        &owner,
+        &vec![&env, (token_address.clone(), 1_000_000_i128)],
+        &vec![
+            &env,
+            Beneficiary {
+                address: beneficiary.clone(),
+                allocation: Allocation::Percentage(10_000),
+            },
+        ],
+        &90,
+        &7,
+        &vec![&env],
+        &0,
+        &None,
+        &0,
     );
+
+    // Requested entries include one that matches the canonical list and one
+    // that does not. The repair must only touch the mismatched entry.
+    let requested = vec![&env, beneficiary.clone(), stale.clone()];
+    let repaired = client.repair_beneficiary_discovery_entries(&will_id, &requested);
+    assert_eq!(repaired, 1);
+
+    // The canonical beneficiary is discoverable and the stale entry is not.
+    assert_beneficiaries_are_indexed(&client, &client.get_will(&will_id));
+    assert_removed_beneficiaries_are_unindexed(&client, will_id, std::slice::from_ref(&stale));
+
+    // Idempotence: a second repair over the same requested entries performs
+    // no further changes.
+    let repaired_again = client.repair_beneficiary_discovery_entries(&will_id, &requested);
+    assert_eq!(repaired_again, 0);
+    assert_beneficiaries_are_indexed(&client, &client.get_will(&will_id));
+    assert_removed_beneficiaries_are_unindexed(&client, will_id, std::slice::from_ref(&stale));
 }

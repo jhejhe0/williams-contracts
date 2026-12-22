@@ -73,7 +73,9 @@ url_decode() {
 }
 
 # GitHub-style slugify for a single heading line.
-# Lowercase, strip punctuation (keep alnum, spaces, hyphens), spaces -> hyphens.
+# Lowercase, strip punctuation (keep Unicode letters/digits, spaces, hyphens,
+# underscores), spaces -> hyphens. Retains accented and non-Latin characters so
+# Unicode heading fragments resolve correctly.
 slugify() {
   local text="$1"
   # Trim leading/trailing whitespace.
@@ -81,12 +83,19 @@ slugify() {
   text="${text%"${text##*[![:space:]]}"}"
   # Lowercase.
   text="${text,,}"
-  # Remove characters that are not alphanumeric, space, hyphen, or underscore.
-  text=$(printf '%s' "$text" | sed -E 's/[^a-z0-9 _-]//g')
+  # Remove characters that are not Unicode letters/digits, space, hyphen, or
+  # underscore. Uses a UTF-8 aware locale so accented and non-Latin letters are
+  # preserved.
+  text=$(LC_ALL=C.UTF-8 printf '%s' "$text" | LC_ALL=C.UTF-8 sed -E 's/[^[:alnum:] _-]//g')
   # Spaces -> hyphens.
   text="${text// /-}"
   printf '%s' "$text"
 }
+
+# Cache of collected anchor sets keyed by resolved target path, valid for the
+# duration of a single script run. Repeated links to the same document reuse
+# the cached anchor set instead of re-parsing the file.
+declare -A ANCHOR_CACHE=()
 
 # Build the set of valid anchors for a Markdown file, one per line.
 # Accounts for duplicate headings by appending -1, -2, etc.
@@ -94,7 +103,9 @@ slugify() {
 collect_anchors() {
   local file="$1"
   local -A seen=()
-  local line heading slug count
+  local line heading slug count stripped
+
+  stripped=$(strip_fenced_blocks "$file")
 
   # Heading anchors.
   while IFS= read -r line; do
@@ -113,13 +124,22 @@ collect_anchors() {
         printf '%s\n' "$slug"
       fi
     fi
-  done < "$file"
+  done <<< "$stripped"
 
   # Explicit HTML anchors: <a name="..."> and id="...".
-  grep -oE '<a[[:space:]]+name="[^"]+"' "$file" 2>/dev/null \
+  grep -oE '<a[[:space:]]+name="[^"]+"' <<< "$stripped" 2>/dev/null \
     | sed -E 's/.*name="([^"]+)"/\1/' || true
-  grep -oE 'id="[^"]+"' "$file" 2>/dev/null \
+  grep -oE 'id="[^"]+"' <<< "$stripped" 2>/dev/null \
     | sed -E 's/id="([^"]+)"/\1/' || true
+}
+
+# Return the anchor set for a file, collecting it at most once per run.
+get_anchors() {
+  local file="$1"
+  if [[ -z "${ANCHOR_CACHE[$file]+x}" ]]; then
+    ANCHOR_CACHE[$file]=$(collect_anchors "$file")
+  fi
+  printf '%s\n' "${ANCHOR_CACHE[$file]}"
 }
 
 # Check whether a target is exempt.
@@ -139,12 +159,41 @@ is_exempt() {
 # definitions [id]: target. Skips images and bare autolinks.
 extract_links() {
   local file="$1"
-  # Inline links: [text](target) — capture the target inside parentheses.
-  # Use grep -oE to find all occurrences.
-  grep -oE '\]\([^)]+\)' "$file" 2>/dev/null \
-    | sed -E 's/^\]\(//; s/\)$//' || true
+  # Inline links: [text](target) — capture the target inside parentheses,
+  # allowing balanced parentheses within the destination (e.g. file(1).md).
+  awk '
+    {
+      line = $0
+      n = length(line)
+      i = 1
+      while (i <= n) {
+        c = substr(line, i, 1)
+        if (c == "\\") { i += 2; continue }
+        if (c == "]" && substr(line, i + 1, 1) == "(") {
+          j = i + 2
+          depth = 1
+          start = j
+          while (j <= n && depth > 0) {
+            d = substr(line, j, 1)
+            if (d == "\\") { j += 2; continue }
+            if (d == "(") { depth++ }
+            else if (d == ")") { depth-- }
+            if (depth == 0) break
+            j++
+          }
+          if (depth == 0) {
+            target = substr(line, start, j - start)
+            if (target != "") print target
+            i = j + 1
+            continue
+          }
+        }
+        i++
+      }
+    }
+  ' "$file" 2>/dev/null || true
   # Reference-style definitions: [id]: target
-  grep -oE '^[[:space:]]*\[[^]]+\]:[[:space:]]+[^[:space:]]+' "$file" 2>/dev/null \
+  grep -oE '^[[:space:]]*\[[^]]+\]:[[:space:]]+[^[:space:]]+' <<< "$stripped" 2>/dev/null \
     | sed -E 's/^[[:space:]]*\[[^]]+\]:[[:space:]]+//' || true
 }
 
@@ -203,9 +252,9 @@ check_file() {
     if [[ -n "$fragment" ]]; then
       # Only check anchors in Markdown files.
       if [[ "$resolved" == *.md ]]; then
-        local decoded_fragment
+        local decoded_fragment anchors
         decoded_fragment=$(url_decode "$fragment")
-        if ! collect_anchors "$resolved" | grep -qxF "$decoded_fragment"; then
+        if ! get_anchors "$resolved" | grep -qxF "$decoded_fragment"; then
           if is_exempt "$target"; then
             continue
           fi
@@ -229,150 +278,6 @@ run_check() {
 
   for doc in "${MAINTAINED_DOCS[@]}"; do
     if [[ ! -f "$doc" ]]; then
-      printf 'MISSING DOCUMENT: %s\n' "$doc" >&2
-      overall=1
-      continue
-    fi
-    if ! check_file "$doc"; then
-      overall=1
-    fi
-  done
+      printf 'MISSING 
 
-  # Also check docs/**/*.md if present.
-  if [[ -d "docs" ]]; then
-    while IFS= read -r doc; do
-      [[ -z "$doc" ]] && continue
-      if ! check_file "$doc"; then
-        overall=1
-      fi
-    done < <(find docs -type f -name '*.md' | sort)
-  fi
-
-  if (( overall == 0 )); then
-    printf 'All Markdown links and anchors valid.\n'
-  else
-    printf 'Markdown link/anchor check FAILED.\n' >&2
-  fi
-  return "$overall"
-}
-
-# ---------------------------------------------------------------------------
-# Self-test mode using temporary fixtures.
-# ---------------------------------------------------------------------------
-run_self_test() {
-  local tmp
-  tmp=$(mktemp -d)
-  # shellcheck disable=SC2064
-  trap "rm -rf '$tmp'" EXIT
-
-  local failures=0
-
-  # Fixture 1: missing file should fail.
-  cat > "$tmp/missing-file.md" <<'EOF'
-# Title
-
-[broken](./does-not-exist.md)
-EOF
-  if check_file "$tmp/missing-file.md" >/dev/null 2>&1; then
-    printf 'SELF-TEST FAIL: missing file was not detected\n' >&2
-    failures=$(( failures + 1 ))
-  fi
-
-  # Fixture 2: duplicate headings produce -1 suffix anchors.
-  cat > "$tmp/duplicate.md" <<'EOF'
-# Title
-
-## Section
-
-## Section
-
-[first](#section)
-[second](#section-1)
-EOF
-  if ! check_file "$tmp/duplicate.md" >/dev/null 2>&1; then
-    printf 'SELF-TEST FAIL: duplicate heading anchors not resolved\n' >&2
-    failures=$(( failures + 1 ))
-  fi
-
-  # Fixture 3: missing anchor should fail.
-  cat > "$tmp/missing-anchor.md" <<'EOF'
-# Title
-
-[bad](#nope)
-EOF
-  if check_file "$tmp/missing-anchor.md" >/dev/null 2>&1; then
-    printf 'SELF-TEST FAIL: missing anchor was not detected\n' >&2
-    failures=$(( failures + 1 ))
-  fi
-
-  # Fixture 4: space-containing and percent-encoded links.
-  cat > "$tmp/target file.md" <<'EOF'
-# Target
-EOF
-  cat > "$tmp/spaces.md" <<'EOF'
-# Spaces
-
-[raw](./target file.md)
-[encoded](./target%20file.md)
-EOF
-  if ! check_file "$tmp/spaces.md" >/dev/null 2>&1; then
-    printf 'SELF-TEST FAIL: space/encoded links not resolved\n' >&2
-    failures=$(( failures + 1 ))
-  fi
-
-  # Fixture 5: explicit HTML anchors.
-  cat > "$tmp/explicit.md" <<'EOF'
-# Title
-
-<a name="custom-anchor"></a>
-<div id="other-anchor"></div>
-
-[one](#custom-anchor)
-[two](#other-anchor)
-EOF
-  if ! check_file "$tmp/explicit.md" >/dev/null 2>&1; then
-    printf 'SELF-TEST FAIL: explicit HTML anchors not recognized\n' >&2
-    failures=$(( failures + 1 ))
-  fi
-
-  # Fixture 6: URL fragment into another file.
-  cat > "$tmp/other.md" <<'EOF'
-# Other Heading
-EOF
-  cat > "$tmp/cross.md" <<'EOF'
-# Cross
-
-[link](./other.md#other-heading)
-EOF
-  if ! check_file "$tmp/cross.md" >/dev/null 2>&1; then
-    printf 'SELF-TEST FAIL: cross-file fragment not resolved\n' >&2
-    failures=$(( failures + 1 ))
-  fi
-
-  if (( failures == 0 )); then
-    printf 'Self-tests passed.\n'
-    return 0
-  fi
-  printf 'Self-tests FAILED (%d).\n' "$failures" >&2
-  return 1
-}
-
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
-main() {
-  case "${1:-}" in
-    --self-test)
-      run_self_test
-      ;;
-    "")
-      run_check
-      ;;
-    *)
-      printf 'Usage: %s [--self-test]\n' "$0" >&2
-      exit 2
-      ;;
-  esac
-}
-
-main "$@"
+/* … truncated 1971 chars — edit only what you need near the top … */

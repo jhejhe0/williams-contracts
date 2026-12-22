@@ -230,6 +230,28 @@ pub struct ProtocolStatsAudit {
     pub consistent: bool,
 }
 
+/// Result of a paginated statistics scan with an explicit snapshot boundary
+/// and mutation epoch (#462).
+///
+/// Clients scanning across multiple chunks compare `(last_id, stats_epoch)`
+/// from each chunk against the first chunk's values: any difference indicates
+/// that a will was created, modified, or archived between reads and the scan
+/// must be restarted to avoid torn totals.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProtocolStatsChunk {
+    /// Live will counts and balance totals accumulated within the scanned range.
+    pub stats: ProtocolStats,
+    /// Next will ID to query in subsequent chunks.
+    pub next_id: u64,
+    /// True once the scan has reached `last_id`.
+    pub is_complete: bool,
+    /// Highest allocated will ID (`NextWillId`) observed when this chunk ran.
+    pub last_id: u64,
+    /// Monotonic mutation epoch incremented whenever any will is saved or archived.
+    pub stats_epoch: u64,
+}
+
 /// Aggregate statistics for the wills owned by a single address (issue #447).
 ///
 /// Returned by `get_owner_stats` so clients can show ownership totals
@@ -711,23 +733,33 @@ pub struct WillHistoryBounds {
     pub archived: bool,
 }
 
-/// Identifies the storage namespace of a record passed to
-/// [`crate::WillContract::batch_renew_rent`].
-#[contracttype]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RentRenewalKind {
-    /// An archived will stored under `DataKey::ArchivedWill(will_id)`.
-    ArchivedWill = 0,
-    /// A live `Released` will that still holds unclaimed hashed-beneficiary reserves.
-    ReleasedReserve = 1,
-}
-
-/// A single entry in a [`crate::WillContract::batch_renew_rent`] request.
+/// Utilization of a single discovery index (`OwnerWills` or `BeneficiaryWills`),
+/// reporting how many slots are currently used and how many remain before
+/// [`storage::MAX_WILLS_PER_INDEX`](crate::storage::MAX_WILLS_PER_INDEX) is reached (#471).
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RentRenewalRequest {
-    pub will_id: u64,
-    pub kind: RentRenewalKind,
+pub struct IndexUtilization {
+    /// Number of will IDs currently stored in the index.
+    pub used: u32,
+    /// Number of remaining slots before the index reaches capacity (`capacity - used`, saturating at 0).
+    pub available: u32,
+    /// Maximum number of will IDs permitted in the index (`MAX_WILLS_PER_INDEX`).
+    pub capacity: u32,
+}
+
+/// Compact projection of a [`WillStatusTransition`] containing only the
+/// sequence number and status transition fields, omitting `will_id`,
+/// `actor`, `action`, and `timestamp` to bound read bandwidth for
+/// status-chart consumers (#472).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WillStatusTransitionHeader {
+    /// Monotonically increasing sequence number of the transition.
+    pub seq: u64,
+    /// The status before the transition.
+    pub from_status: WillStatus,
+    /// The status after the transition.
+    pub to_status: WillStatus,
 }
 
 #[cfg(test)]
