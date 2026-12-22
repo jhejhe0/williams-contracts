@@ -40,6 +40,13 @@ extract_crate_version() {
         || true
 }
 
+# Normalize a version to a dotted representation so packed Rust integer
+# literals (e.g. 1_2_3) can be compared with decoded crate versions (1.2.3).
+normalize_version() {
+    local version="$1"
+    printf '%s' "$version" | tr '_' '.'
+}
+
 BASE_CONTRACT_VERSION="$(extract_contract_version "$BASE_REF")"
 HEAD_CONTRACT_VERSION="$(extract_contract_version "$HEAD_REF")"
 
@@ -69,9 +76,12 @@ if [ "$CONTRACT_VERSION_CHANGED" -eq 1 ]; then
         exit 1
     fi
 
+    NORMALIZED_CONTRACT_VERSION="$(normalize_version "$HEAD_CONTRACT_VERSION")"
+    NORMALIZED_CRATE_VERSION="$(normalize_version "$HEAD_CRATE_VERSION")"
+
     if [ "$BASE_CRATE_VERSION" = "$HEAD_CRATE_VERSION" ] \
-        || [ "$HEAD_CRATE_VERSION" != "$HEAD_CONTRACT_VERSION" ]; then
-        echo "::error::CONTRACT_VERSION changed in $LIB_PATH but the crate version was not bumped to match ($HEAD_CONTRACT_VERSION). Bump the crate version (e.g. version = \"$HEAD_CONTRACT_VERSION\") alongside CONTRACT_VERSION."
+        || [ "$NORMALIZED_CRATE_VERSION" != "$NORMALIZED_CONTRACT_VERSION" ]; then
+        echo "::error::CONTRACT_VERSION changed in $LIB_PATH but the crate version was not bumped to match ($NORMALIZED_CONTRACT_VERSION). Bump the crate version (e.g. version = \"$NORMALIZED_CONTRACT_VERSION\") alongside CONTRACT_VERSION."
         exit 1
     fi
 fi

@@ -76,12 +76,24 @@ if [[ -z "$cargo_version" ]]; then
   exit 1
 fi
 
+# Normalize the crate version to the same dotted MAJOR.MINOR.PATCH form as the
+# decoded CONTRACT_VERSION (#485). Cargo.toml may carry a pre-release/build
+# suffix (e.g. `1.2.3-rc.1`); compare only the numeric core so a packed bump
+# and a dotted bump are compared on equal footing.
+cargo_version_core="${cargo_version%%-*}"
+cargo_version_core="${cargo_version_core%%+*}"
+
+if ! [[ "$cargo_version_core" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "::error::could not parse crate version '$cargo_version' in $CARGO_TOML as MAJOR.MINOR.PATCH"
+  exit 1
+fi
+
 echo "CONTRACT_VERSION ($LIB_RS):    $contract_version -> $decoded_version"
 echo "crate version    ($CARGO_TOML): $cargo_version"
 
 status=0
 
-if [[ "$decoded_version" != "$cargo_version" ]]; then
+if [[ "$decoded_version" != "$cargo_version_core" ]]; then
   echo "::error::CONTRACT_VERSION decodes to '$decoded_version' but $CARGO_TOML has version '$cargo_version' -- bump both together (see CONTRIBUTING.md#contract-versioning)"
   status=1
 fi

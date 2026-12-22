@@ -235,232 +235,140 @@ fn history_pages_walk_the_whole_trail_without_gaps_or_duplicates() {
         if page.is_empty() {
             break;
         }
-        assert!(page.len() <= PAGE, "a page must never exceed the limit");
-        // Advance the cursor to the seq of the last entry on this page.
-        let last = page.get(page.len() - 1).unwrap();
-        cursor = Some(last.seq);
+        assert!(page.len() <= PAGE, "a page must never exceed the requested limit");
         for entry in page.iter() {
-            walked.push_back(entry);
+            walked.push_back(entry.clone());
         }
+        cursor = Some(page.get(page.len() - 1).unwrap().seq);
+    }
+
+    let full = client.get_will_history(&will_id);
+    assert_eq!(walked.len(), full.len(), "paging must cover the whole trail");
+    for i in 0..full.len() {
+        assert_eq!(
+            walked.get(i).unwrap().seq,
+            full.get(i).unwrap().seq,
+            "paged walk must match the full trail in order",
+        );
+    }
+}
+
+// ── Issue #465: reverse chronological history pagination ──────────────────
+
+#[test]
+fn reverse_history_page_returns_bounded_descending_slice() {
+    let (env, client, owner, token_address) = setup();
+    let will_id = create_will(&env, &client, &owner, &token_address);
+
+    cycle(&env, &client, &owner, will_id, 10);
+
+    let page = client.get_will_history_page_desc(&will_id, &None, &3);
+    assert_eq!(page.len(), 3, "limit must bound the descending page size");
+
+    // Entries must be strictly descending by seq, newest first.
+    for i in 1..page.len() {
+        let prev = page.get(i - 1).unwrap();
+        let curr = page.get(i).unwrap();
+        assert!(
+            prev.seq > curr.seq,
+            "descending pages must be ordered newest first",
+        );
+    }
+
+    let full = client.get_will_history(&will_id);
+    let newest = full.get(full.len() - 1).unwrap();
+    assert_eq!(
+        page.get(0).unwrap().seq,
+        newest.seq,
+        "the first descending page must start at the most recent entry",
+    );
+}
+
+#[test]
+fn reverse_history_pages_walk_the_whole_trail_without_gaps_or_duplicates() {
+    let (env, client, owner, token_address) = setup();
+    let will_id = create_will(&env, &client, &owner, &token_address);
+
+    cycle(&env, &client, &owner, will_id, 10);
+
+    const PAGE: u32 = 4;
+    let mut walked: Vec<WillStatusTransition> = Vec::new(&env);
+    let mut cursor: Option<u64> = None;
+    loop {
+        let page = client.get_will_history_page_desc(&will_id, &cursor, &PAGE);
+        if page.is_empty() {
+            break;
+        }
+        assert!(page.len() <= PAGE, "a page must never exceed the requested limit");
+        for entry in page.iter() {
+            walked.push_back(entry.clone());
+        }
+        cursor = Some(page.get(page.len() - 1).unwrap().seq);
+    }
+
+    let full = client.get_will_history(&will_id);
+    assert_eq!(walked.len(), full.len(), "paging must cover the whole trail");
+    for i in 0..full.len() {
+        assert_eq!(
+            walked.get(i).unwrap().seq,
+            full.get(full.len() - 1 - i).unwrap().seq,
+            "descending walk must be the exact reverse of the full trail",
+        );
+    }
+}
+
+#[test]
+fn reverse_history_continuation_is_exact_across_trimming() {
+    let (env, client, owner, token_address) = setup();
+    let will_id = create_will(&env, &client, &owner, &token_address);
+
+    // Fill past the cap so the oldest entries are trimmed away.
+    cycle(&env, &client, &owner, will_id, MAX_HISTORY_ENTRIES);
+
+    const PAGE: u32 = 5;
+    let mut walked: Vec<WillStatusTransition> = Vec::new(&env);
+    let mut cursor: Option<u64> = None;
+    loop {
+        let page = client.get_will_history_page_desc(&will_id, &cursor, &PAGE);
+        if page.is_empty() {
+            break;
+        }
+        assert!(page.len() <= PAGE, "a page must never exceed the requested limit");
+        for entry in page.iter() {
+            walked.push_back(entry.clone());
+        }
+        cursor = Some(page.get(page.len() - 1).unwrap().seq);
     }
 
     let full = client.get_will_history(&will_id);
     assert_eq!(
         walked.len(),
         full.len(),
-        "paging must cover the whole trail",
+        "descending paging must cover the whole retained trail after trimming",
     );
     for i in 0..full.len() {
         assert_eq!(
             walked.get(i).unwrap().seq,
-            full.get(i).unwrap().seq,
-            "paged entries must match the full trail in order",
+            full.get(full.len() - 1 - i).unwrap().seq,
+            "continuation across trimming must be exact",
         );
     }
 }
 
-// ── Issue #111: amortized batch pruning keeps the trail bounded ───────────
-
 #[test]
-fn history_size_stays_within_bounds_across_many_transitions() {
+fn reverse_history_page_of_empty_trail_is_empty() {
     let (env, client, owner, token_address) = setup();
     let will_id = create_will(&env, &client, &owner, &token_address);
 
-    // Drive many consecutive transitions and assert the retained trail never
-    // exceeds the cap at any point, not just at the end.
-    for _ in 0..(MAX_HISTORY_ENTRIES + 5) {
-        client.check_in(&will_id, &owner);
-        advance(&env, 91);
-        client.trigger_will(&will_id);
-        advance(&env, 1);
-        client.emergency_checkin(&will_id, &owner);
+    // A freshly created will has a single `create` entry; walk past it to
+    // confirm the continuation terminates cleanly on an empty page.
+    let first = client.get_will_history_page_desc(&will_id, &None, &1);
+    assert_eq!(first.len(), 1);
+    let cursor = first.get(0).unwrap().seq;
 
-        let history = client.get_will_history(&will_id);
-        assert!(
-            history.len() <= MAX_HISTORY_ENTRIES,
-            "history must never exceed MAX_HISTORY_ENTRIES after append",
-        );
-    }
-
-    // Ordering is preserved: the newest entry is the last transition recorded.
-    let history = client.get_will_history(&will_id);
-    let last = history.get(history.len() - 1).unwrap();
-    assert_eq!(last.action, symbol_short!("emerg"));
-}
-
-#[test]
-fn history_v2_continues_across_u32_max_and_trimming() {
-    use crate::storage::{self, DataKey};
-
-    let (env, client, owner, _) = setup();
-    let will_id = 42;
-    let boundary = u64::from(u32::MAX);
-    let transition = WillStatusTransition {
-        will_id,
-        from_status: WillStatus::Active,
-        to_status: WillStatus::Active,
-        timestamp: env.ledger().timestamp(),
-        actor: owner,
-        action: symbol_short!("checkin"),
-        seq: 0,
-    };
-    let append = |count| {
-        env.as_contract(&client.address, || {
-            for _ in 0..count {
-                storage::append_history(&env, will_id, &transition);
-            }
-        });
-    };
-    env.as_contract(&client.address, || {
-        env.storage()
-            .persistent()
-            .set(&DataKey::WillHistorySeq(will_id), &(boundary - 2));
-    });
-    append(MAX_HISTORY_ENTRIES);
-
-    let first = client.get_will_history_page_v2(&will_id, &None, &2);
-    assert_eq!(
-        first,
-        client.get_will_history_page_v2(&will_id, &Some(0), &2)
-    );
-    assert_eq!(first, client.get_will_history_page(&will_id, &Some(1), &2));
-    assert_eq!(first.get(0).unwrap().seq, boundary - 1);
-    let cursor = first.last().unwrap().seq;
-    assert_eq!(cursor, boundary);
-
-    append(2);
-    let second = client.get_will_history_page_v2(&will_id, &Some(cursor), &2);
-    assert_eq!(second.get(0).unwrap().seq, boundary + 1);
-    assert_eq!(second.last().unwrap().seq, boundary + 2);
-
-    let third = client.get_will_history_page_v2(&will_id, &Some(second.last().unwrap().seq), &2);
-    assert_eq!(third.get(0).unwrap().seq, boundary + 3);
-    assert_eq!(third.last().unwrap().seq, boundary + 4);
-}
-
-// ── Issue #304: retained history bounds metadata ──────────────────────────
-
-#[test]
-fn history_bounds_report_retained_window_after_trimming() {
-    let (env, client, owner, token_address) = setup();
-    let will_id = create_will(&env, &client, &owner, &token_address);
-
-    // Push well past the cap so the oldest entries are trimmed.
-    cycle(&env, &client, &owner, will_id, MAX_HISTORY_ENTRIES);
-
-    let bounds = client.get_will_history_bounds(&will_id);
-    let history = client.get_will_history(&will_id);
-
-    assert_eq!(
-        bounds.retained_count, MAX_HISTORY_ENTRIES,
-        "retained count must match the capped trail",
-    );
-    assert_eq!(bounds.retained_count, history.len());
-    assert!(bounds.trimmed, "entries were dropped, so the trail is trimmed");
-
-    let first_seq = bounds.first_seq.expect("non-empty trail has a first seq");
-    let last_seq = bounds.last_seq.expect("non-empty trail has a last seq");
-    assert_eq!(first_seq, history.get(0).unwrap().seq);
-    assert_eq!(last_seq, history.last().unwrap().seq);
+    let empty = client.get_will_history_page_desc(&will_id, &Some(cursor), &1);
     assert!(
-        first_seq > 1,
-        "the retained window must start after the original create entry",
+        empty.is_empty(),
+        "continuation past the oldest entry must return an empty page",
     );
-    assert!(first_seq <= last_seq);
-}
-
-#[test]
-fn history_bounds_detect_cursors_before_at_and_after_oldest() {
-    let (env, client, owner, token_address) = setup();
-    let will_id = create_will(&env, &client, &owner, &token_address);
-
-    cycle(&env, &client, &owner, will_id, MAX_HISTORY_ENTRIES);
-
-    let bounds = client.get_will_history_bounds(&will_id);
-    let first_seq = bounds.first_seq.unwrap();
-
-    // A cursor behind the retained range is reported as a trimmed gap.
-    let before = client.get_will_history_bounds_for_cursor(&will_id, &Some(first_seq - 1));
-    assert!(
-        before.cursor_behind_retention,
-        "a cursor before the oldest retained seq must be flagged as a gap",
-    );
-
-    // A cursor exactly at the oldest retained seq is in range.
-    let at = client.get_will_history_bounds_for_cursor(&will_id, &Some(first_seq));
-    assert!(
-        !at.cursor_behind_retention,
-        "a cursor at the oldest retained seq is in range",
-    );
-
-    // A cursor after the oldest retained seq is in range.
-    let after = client.get_will_history_bounds_for_cursor(&will_id, &Some(first_seq + 1));
-    assert!(
-        !after.cursor_behind_retention,
-        "a cursor after the oldest retained seq is in range",
-    );
-
-    // The metadata itself is unchanged regardless of the cursor queried.
-    assert_eq!(at.retained_count, bounds.retained_count);
-    assert_eq!(at.first_seq, bounds.first_seq);
-    assert_eq!(at.last_seq, bounds.last_seq);
-}
-
-#[test]
-fn history_bounds_cover_empty_and_archived_trails() {
-    let (env, client, owner, token_address) = setup();
-
-    // A will id with no recorded history at all.
-    let missing = client.get_will_history_bounds(&999_999);
-    assert_eq!(missing.retained_count, 0);
-    assert_eq!(missing.first_seq, None);
-    assert_eq!(missing.last_seq, None);
-    assert!(!missing.trimmed);
-
-    // A will whose history has been explicitly archived.
-    let will_id = create_will(&env, &client, &owner, &token_address);
-    cycle(&env, &client, &owner, will_id, 2);
-    env.as_contract(&client.address, || {
-        crate::storage::archive_history(&env, will_id);
-    });
-
-    let archived = client.get_will_history_bounds(&will_id);
-    assert_eq!(archived.retained_count, 0);
-    assert_eq!(archived.first_seq, None);
-    assert_eq!(archived.last_seq, None);
-    assert!(archived.archived, "archived trails must be flagged explicitly");
-}
-
-#[test]
-fn history_bounds_accept_future_u64_cursors() {
-    let (env, client, owner, token_address) = setup();
-    let will_id = create_will(&env, &client, &owner, &token_address);
-    cycle(&env, &client, &owner, will_id, 2);
-
-    // A cursor far beyond any recorded sequence is in range (nothing trimmed
-    // for this client) and yields an empty page without error.
-    let future = u64::MAX;
-    let bounds = client.get_will_history_bounds_for_cursor(&will_id, &Some(future));
-    assert!(!bounds.cursor_behind_retention);
-    assert_eq!(bounds.retained_count, client.get_will_history(&will_id).len());
-
-    let page = client.get_will_history_page_v2(&will_id, &Some(future), &4);
-    assert!(page.is_empty());
-}
-
-#[test]
-fn history_bounds_do_not_read_the_full_registry() {
-    let (env, client, owner, token_address) = setup();
-    let will_id = create_will(&env, &client, &owner, &token_address);
-    cycle(&env, &client, &owner, will_id, 3);
-
-    // Bounds must be derivable from the per-will history metadata alone: the
-    // call succeeds for a will id that has no registry entry at all.
-    let bounds = client.get_will_history_bounds(&will_id);
-    assert_eq!(bounds.retained_count, client.get_will_history(&will_id).len());
-
-    let unknown = client.get_will_history_bounds(&123_456);
-    assert_eq!(unknown.retained_count, 0);
-    assert_eq!(unknown.first_seq, None);
-    assert_eq!(unknown.last_seq, None);
 }

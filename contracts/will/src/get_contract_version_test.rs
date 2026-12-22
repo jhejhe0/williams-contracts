@@ -84,6 +84,17 @@ fn test_contract_version_pre_release_detection() {
     }
 }
 
+#[test]
+fn test_get_contract_limits_matches_validation_constants() {
+    let (_env, client, _owner) = setup();
+
+    let limits = client.get_contract_limits();
+
+    assert_eq!(limits.version, crate::CONTRACT_LIMITS_VERSION);
+    assert_eq!(limits.max_beneficiaries, crate::MAX_BENEFICIARIES);
+    assert_eq!(limits.min_confirmation_delay, crate::MIN_CONFIRMATION_DELAY);
+}
+
 // NOTE: two tests previously here (`..._with_migrate_will_version_check` and
 // `..._with_mismatched_version_fails_migrate`) asserted that `migrate_will`
 // takes a caller-supplied version and rejects a mismatch against

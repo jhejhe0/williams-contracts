@@ -235,6 +235,55 @@ fn clone_will_rejects_duplicate_tokens() {
             ],
         ),
         Err(Ok(WillError::DuplicateToken.into())),
-        "clone_will must reject duplicate token addresses (#54)"
+        "clone_will must reject duplicate tokens (#54)"
+    );
+}
+
+// --- Tests for issue #450 ---
+
+#[test]
+fn clone_delegation_policy_keeps_source_and_child_authorization_independent() {
+    let (env, contract_id, owner, token_address, source_id) = setup();
+    let client = WillContractClient::new(&env, &contract_id);
+
+    let delegate = Address::generate(&env);
+    client.set_delegate(&source_id, &owner, &Some(delegate.clone()));
+
+    // Default clone_will semantics remain compatible: the clone does not
+    // inherit the source's delegate, so the source's delegate cannot check in
+    // on the child.
+    let clone_id = client.clone_will(
+        &source_id,
+        &owner,
+        &vec![&env, (token_address.clone(), 500_000_i128)],
+    );
+    assert_eq!(client.get_will(&clone_id).delegate, None);
+
+    // Source authorization is unaffected by cloning.
+    client.check_in(&source_id, &delegate);
+    assert_eq!(client.get_will(&source_id).delegate, Some(delegate.clone()));
+
+    // The source's delegate is not authorized for the child.
+    use crate::WillError;
+    assert_eq!(
+        client.try_check_in(&clone_id, &delegate),
+        Err(Ok(WillError::Unauthorized.into())),
+        "source delegate must not authorize the child clone (#450)"
+    );
+
+    // The owner can independently delegate check-in authority on the child.
+    let child_delegate = Address::generate(&env);
+    client.set_delegate(&clone_id, &owner, &Some(child_delegate.clone()));
+    client.check_in(&clone_id, &child_delegate);
+    assert_eq!(
+        client.get_will(&clone_id).delegate,
+        Some(child_delegate.clone())
+    );
+
+    // Child authorization does not leak back to the source.
+    assert_eq!(
+        client.try_check_in(&source_id, &child_delegate),
+        Err(Ok(WillError::Unauthorized.into())),
+        "child delegate must not authorize the source will (#450)"
     );
 }

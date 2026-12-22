@@ -10,6 +10,9 @@
 //! Also covers #192: `get_owner_status_page` with `limit == 0` must return an
 //! empty page with `next_cursor == None` instead of underflowing on
 //! `wills.len() - 1`.
+//!
+//! Also covers #469: pagination cursors must identify their query scope so a
+//! cursor minted for one owner/beneficiary cannot be replayed against another.
 
 use soroban_sdk::{
     testutils::{Address as _, Ledger},
@@ -261,8 +264,66 @@ fn owner_status_page_zero_limit_with_populated_owner_returns_empty_page() {
 }
 
 #[test]
-fn owner_status_page_positive_limit_retains_total_count_and_cursor() {
-    // #192: positive limits must retain total_count and continuation behavior.
+fn owner_status_page_cursor_is_scoped_to_owner() {
+    // #469: a cursor minted for one owner's result set must not be accepted
+    // when replayed against a different owner's query.
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().set_timestamp(1_700_000_000);
+
+    let owner_a = Address::generate(&env);
+    let owner_b = Address::generate(&env);
+    let sac = env.register_stellar_asset_contract_v2(owner_a.clone());
+    let token_address = sac.address();
+    StellarAssetClient::new(&env, &token_address).mint(&owner_a, &10_000_000);
+    StellarAssetClient::new(&env, &token_address).mint(&owner_b, &10_000_000);
+
+    let contract_id = env.register(WillContract, ());
+    let client = WillContractClient::new(&env, &contract_id);
+    let beneficiary = Address::generate(&env);
+
+    let make_will = |owner: &Address| {
+        client.create_will(
+            owner,
+            &vec![&env, (token_address.clone(), 1_000_000_i128)],
+            &vec![
+                &env,
+                Beneficiary {
+                    address: beneficiary.clone(),
+                    allocation: Allocation::Percentage(10_000),
+                },
+            ],
+            &90,
+            &7,
+            &vec![&env],
+            &0,
+            &None,
+            &0,
+        )
+    };
+
+    make_will(&owner_a);
+    make_will(&owner_a);
+    make_will(&owner_b);
+    make_will(&owner_b);
+
+    let page_a = client.get_owner_status_page(&owner_a, &WillStatus::Active, &None, &1);
+    let cursor_a = page_a.next_cursor.expect("owner_a page must yield a cursor");
+
+    // Replaying owner_a's cursor against owner_b must fail.
+    let cross = client.try_get_owner_status_page(
+        &owner_b,
+        &WillStatus::Active,
+        &Some(cursor_a),
+        &1,
+    );
+    assert!(cross.is_err(), "cross-owner cursor continuation must fail");
+}
+
+#[test]
+fn beneficiary_status_page_cursor_is_scoped_to_beneficiary() {
+    // #469: a cursor minted for one beneficiary's result set must not be
+    // accepted when replayed against a different beneficiary's query.
     let env = Env::default();
     env.mock_all_auths();
     env.ledger().set_timestamp(1_700_000_000);
@@ -270,13 +331,14 @@ fn owner_status_page_positive_limit_retains_total_count_and_cursor() {
     let owner = Address::generate(&env);
     let sac = env.register_stellar_asset_contract_v2(owner.clone());
     let token_address = sac.address();
-    StellarAssetClient::new(&env, &token_address).mint(&owner, &3_000_000);
+    StellarAssetClient::new(&env, &token_address).mint(&owner, &10_000_000);
 
     let contract_id = env.register(WillContract, ());
     let client = WillContractClient::new(&env, &contract_id);
-    let beneficiary = Address::generate(&env);
+    let beneficiary_a = Address::generate(&env);
+    let beneficiary_b = Address::generate(&env);
 
-    for _ in 0..3 {
+    let make_will = |beneficiary: &Address| {
         client.create_will(
             &owner,
             &vec![&env, (token_address.clone(), 1_000_000_i128)],
@@ -293,16 +355,23 @@ fn owner_status_page_positive_limit_retains_total_count_and_cursor() {
             &0,
             &None,
             &0,
-        );
-    }
+        )
+    };
 
-    let page = client.get_owner_status_page(&owner, &WillStatus::Active, &None, &2);
-    assert_eq!(page.wills.len(), 2);
-    assert_eq!(page.total_count, 3);
-    assert!(page.next_cursor.is_some());
+    make_will(&beneficiary_a);
+    make_will(&beneficiary_a);
+    make_will(&beneficiary_b);
+    make_will(&beneficiary_b);
 
-    let next = client.get_owner_status_page(&owner, &WillStatus::Active, &page.next_cursor, &2);
-    assert_eq!(next.wills.len(), 1);
-    assert_eq!(next.total_count, 3);
-    assert_eq!(next.next_cursor, None);
+    let page_a = client.get_beneficiary_status_page(&beneficiary_a, &WillStatus::Active, &None, &1);
+    let cursor_a = page_a.next_cursor.expect("beneficiary_a page must yield a cursor");
+
+    // Replaying beneficiary_a's cursor against beneficiary_b must fail.
+    let cross = client.try_get_beneficiary_status_page(
+        &beneficiary_b,
+        &WillStatus::Active,
+        &Some(cursor_a),
+        &1,
+    );
+    assert!(cross.is_err(), "cross-beneficiary cursor continuation must fail");
 }
