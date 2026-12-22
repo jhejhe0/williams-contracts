@@ -318,7 +318,7 @@ Every state-mutating entry point publishes exactly one event so that off-chain i
 | `update_will_settings` | `"setupd"` | `(owner: Address, update_fields: Vec<Symbol>)` — also emits `"guardup"` when guardians change |
 | `close_will` | `"closed"` | `owner: Address` |
 | `top_up` | `"topup"` | `(owner: Address, token: Address, amount: i128, new_balance: i128)` |
-| `guardian_trigger` | `"gvote"` | `(guardian: Address, weight: u32, total_weight: u32)` |
+| `guardian_trigger` | `"gvote"` | `(guardian: Address, weight: u32, total_weight: u32, reason: GuardianVoteReason)` |
 | `accept_guardian_role` | `"gaccept"` | `guardian: Address` |
 | `reject_guardian_role` | `"greject"` | `guardian: Address` |
 | `guardian_cancel` (cancel vote) | `"gcvote"` | `(guardian: Address, weight: u32, total_weight: u32)` |

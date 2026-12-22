@@ -24,8 +24,10 @@ use soroban_sdk::{
 use crate::event_test_support as ev;
 
 use crate::{
-    events,
-    types::{Allocation, Beneficiary, Guardian, GuardianConsent},
+    events, storage,
+    types::{
+        Allocation, Beneficiary, Guardian, GuardianConsent, GuardianVoteReason, TokenLockedBalance,
+    },
     WillContract, WillContractClient,
 };
 
@@ -288,6 +290,230 @@ fn test_beneficiaries_updated_event_snapshot() {
     );
 }
 
+fn decode_vote_reason(env: &Env, sc: &soroban_sdk::xdr::ScVal) -> GuardianVoteReason {
+    let val = soroban_sdk::Val::try_from_val(env, sc).expect("valid Val from ScVal");
+    <GuardianVoteReason as soroban_sdk::TryFromVal<Env, soroban_sdk::Val>>::try_from_val(env, &val)
+        .expect("valid GuardianVoteReason")
+}
+
+#[test]
+fn test_guardian_trigger_emitted_reason_matches_stored_vote() {
+    let (env, owner, _contract_id, client) = setup_test_env();
+
+    let token = env
+        .register_stellar_asset_contract_v2(owner.clone())
+        .address();
+    StellarAssetClient::new(&env, &token).mint(&owner, &1_000_000_i128);
+
+    let beneficiary = Address::generate(&env);
+    let g1 = Address::generate(&env);
+    let g2 = Address::generate(&env);
+    let g3 = Address::generate(&env);
+
+    let will_id = client.create_will(
+        &owner,
+        &vec![&env, (token, 1_000_000_i128)],
+        &vec![
+            &env,
+            Beneficiary {
+                address: beneficiary,
+                allocation: Allocation::Percentage(10_000),
+            },
+        ],
+        &90,
+        &7,
+        &vec![
+            &env,
+            Guardian {
+                address: g1.clone(),
+                weight: 1,
+                consent: GuardianConsent::Pending,
+            },
+            Guardian {
+                address: g2.clone(),
+                weight: 1,
+                consent: GuardianConsent::Pending,
+            },
+            Guardian {
+                address: g3.clone(),
+                weight: 1,
+                consent: GuardianConsent::Pending,
+            },
+        ],
+        &4, // high threshold so none of the 3 votes triggers release yet
+        &None,
+        &0,
+    );
+    client.confirm_will(&will_id, &owner);
+    client.accept_guardian_role(&will_id, &g1);
+    client.accept_guardian_role(&will_id, &g2);
+    client.accept_guardian_role(&will_id, &g3);
+
+    // Advance past guardian cooldown (7 days).
+    env.ledger()
+        .set_timestamp(env.ledger().timestamp() + 8 * 86_400);
+
+    let cases = [
+        (g1.clone(), GuardianVoteReason::Deceased),
+        (g2.clone(), GuardianVoteReason::Incapacitated),
+        (g3.clone(), GuardianVoteReason::Unreachable),
+    ];
+
+    for (guardian, expected_reason) in cases.iter() {
+        client.guardian_trigger(&will_id, guardian, expected_reason);
+
+        // Event-only consumer: find the gvote event for this guardian.
+        let all_events = env.events().all();
+        let gvote_event = all_events
+            .events()
+            .iter()
+            .find(|event| {
+                ev::topic_symbol(&env, event) == Some(symbol_short!("gvote"))
+                    && ev::topic_u64(event, 1) == Some(will_id)
+                    && ev::data_vec(event)
+                        .and_then(|d| ev::address_from(&d[0], &env))
+                        .as_ref()
+                        == Some(guardian)
+            })
+            .expect("gvote event must be emitted for guardian");
+
+        let data = ev::data_vec(gvote_event).expect("gvote data tuple");
+        assert_eq!(data.len(), 4);
+        let emitted_reason = decode_vote_reason(&env, &data[3]);
+        assert_eq!(emitted_reason, *expected_reason);
+
+        // Verify emitted reason matches stored vote status.
+        let stored_status = client
+            .get_guardian_vote_status(&will_id, guardian)
+            .expect("stored vote must exist");
+        assert_eq!(emitted_reason, stored_status.reason);
+    }
+}
+
+#[test]
+fn test_repair_protocol_stats_emits_receipt_with_changed_tokens() {
+    let (env, owner, contract_id, client) = setup_test_env();
+
+    let token_a = env
+        .register_stellar_asset_contract_v2(owner.clone())
+        .address();
+    let token_b = env
+        .register_stellar_asset_contract_v2(owner.clone())
+        .address();
+    let stale_token = Address::generate(&env);
+
+    StellarAssetClient::new(&env, &token_a).mint(&owner, &500_000_i128);
+    StellarAssetClient::new(&env, &token_b).mint(&owner, &250_000_i128);
+
+    let beneficiary = Address::generate(&env);
+    client.create_will(
+        &owner,
+        &vec![
+            &env,
+            (token_a.clone(), 500_000_i128),
+            (token_b.clone(), 250_000_i128),
+        ],
+        &vec![
+            &env,
+            Beneficiary {
+                address: beneficiary,
+                allocation: Allocation::Percentage(10_000),
+            },
+        ],
+        &90,
+        &7,
+        &vec![&env],
+        &0,
+        &None,
+        &0,
+    );
+
+    // Inject drift: wrong active_will_count (5 instead of 1), wrong token_a total,
+    // and an extra stale token entry that should be dropped. token_b remains accurate.
+    env.as_contract(&contract_id, || {
+        let drifted = crate::types::ProtocolStats {
+            active_will_count: 5,
+            total_locked_by_token: vec![
+                &env,
+                TokenLockedBalance {
+                    token: token_a.clone(),
+                    total_locked: 100_000,
+                },
+                TokenLockedBalance {
+                    token: token_b.clone(),
+                    total_locked: 250_000,
+                },
+                TokenLockedBalance {
+                    token: stale_token.clone(),
+                    total_locked: 9_999,
+                },
+            ],
+        };
+        storage::save_protocol_stats(&env, &drifted);
+    });
+
+    let actor = Address::generate(&env);
+    let repaired = client.repair_protocol_stats(&actor);
+    assert_eq!(repaired.active_will_count, 1);
+    assert_eq!(repaired.total_locked_by_token.len(), 2);
+
+    let receipt = find_event_by_topic(&env, symbol_short!("statsrep"), None)
+        .expect("statsrep receipt event must be emitted");
+    let data = ev::data_vec(&receipt).expect("statsrep data tuple");
+    assert_eq!(data.len(), 6);
+    assert_eq!(ev::address_from(&data[0], &env), Some(actor));
+    assert_eq!(ev::u64_from(&data[1]), Some(5)); // before_active_wills
+    assert_eq!(ev::u64_from(&data[2]), Some(1)); // after_active_wills
+    assert_eq!(ev::u32_from(&data[3]), Some(3)); // before_token_count
+    assert_eq!(ev::u32_from(&data[4]), Some(2)); // after_token_count
+    assert_eq!(ev::u32_from(&data[5]), Some(2)); // changed_token_count (token_a + stale_token)
+}
+
+#[test]
+fn test_cross_network_event_replay_deduplication() {
+    extern crate std;
+    use std::collections::BTreeSet;
+    use std::format;
+    use std::string::String;
+    use std::vec::Vec as StdVec;
+
+    fn checkpoint_key(
+        network: &str,
+        contract_id: &str,
+        ledger: u32,
+        tx_index: u32,
+        event_index: u32,
+    ) -> String {
+        format!("{network}:{contract_id}:{ledger}:{tx_index}:{event_index}")
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut processed: StdVec<(String, u64)> = StdVec::new();
+
+    let stream = [
+        // will_id = 1 on testnet
+        ("testnet", "CAAA...1", 1000u32, 0u32, 0u32, 1u64),
+        // Exact replay of the same testnet event (must be deduplicated)
+        ("testnet", "CAAA...1", 1000u32, 0u32, 0u32, 1u64),
+        // will_id = 1 on pubnet (same will_id, different network/contract -> must NOT collide)
+        ("pubnet", "CBBB...2", 1000u32, 0u32, 0u32, 1u64),
+        // Next event in same tx on pubnet (different event_index -> must NOT collide)
+        ("pubnet", "CBBB...2", 1000u32, 0u32, 1u32, 1u64),
+    ];
+
+    for (network, contract_id, ledger, tx_idx, ev_idx, will_id) in stream {
+        let key = checkpoint_key(network, contract_id, ledger, tx_idx, ev_idx);
+        if seen.insert(key.clone()) {
+            processed.push((key, will_id));
+        }
+    }
+
+    assert_eq!(processed.len(), 3);
+    assert_eq!(processed[0].0, "testnet:CAAA...1:1000:0:0");
+    assert_eq!(processed[1].0, "pubnet:CBBB...2:1000:0:0");
+    assert_eq!(processed[2].0, "pubnet:CBBB...2:1000:0:1");
+}
+
 #[test]
 fn test_guardians_updated_event_snapshot() {
     let (env, owner, contract_id, _client) = setup_test_env();
@@ -374,9 +600,10 @@ fn test_guardian_voted_event_snapshot() {
     let guardian = Address::generate(&env);
     let weight = 1u32;
     let total_weight = 2u32;
+    let reason = GuardianVoteReason::Incapacitated;
 
     env.as_contract(&contract_id, || {
-        events::guardian_voted(&env, will_id, &guardian, weight, total_weight);
+        events::guardian_voted(&env, will_id, &guardian, weight, total_weight, reason);
     });
 
     // Verify guardian_voted event
@@ -384,10 +611,17 @@ fn test_guardian_voted_event_snapshot() {
         .expect("guardian_voted event not found");
 
     let data = ev::data_vec(&event_data).expect("vote data is a tuple");
-    assert_eq!(data.len(), 3);
+    assert_eq!(data.len(), 4);
     assert_eq!(ev::address_from(&data[0], &env), Some(guardian.clone()));
     assert_eq!(ev::u32_from(&data[1]), Some(weight));
     assert_eq!(ev::u32_from(&data[2]), Some(total_weight));
+    let val = soroban_sdk::Val::try_from_val(&env, &data[3]).expect("valid reason val");
+    let decoded_reason =
+        <GuardianVoteReason as soroban_sdk::TryFromVal<Env, soroban_sdk::Val>>::try_from_val(
+            &env, &val,
+        )
+        .expect("decode GuardianVoteReason");
+    assert_eq!(decoded_reason, reason);
 }
 
 #[test]
@@ -816,4 +1050,228 @@ fn test_multi_token_event_snapshot_with_mixed_allocations() {
         ev::beneficiary_list_from(&env, &data[2]),
         Some(beneficiaries.clone())
     );
+}
+
+fn decode_vote_reason(env: &Env, sc: &soroban_sdk::xdr::ScVal) -> GuardianVoteReason {
+    let val = soroban_sdk::Val::try_from_val(env, sc).expect("valid Val from ScVal");
+    <GuardianVoteReason as soroban_sdk::TryFromVal<Env, soroban_sdk::Val>>::try_from_val(env, &val)
+        .expect("valid GuardianVoteReason")
+}
+
+#[test]
+fn test_guardian_trigger_emitted_reason_matches_stored_vote() {
+    let (env, owner, _contract_id, client) = setup_test_env();
+
+    let token = env
+        .register_stellar_asset_contract_v2(owner.clone())
+        .address();
+    StellarAssetClient::new(&env, &token).mint(&owner, &1_000_000_i128);
+
+    let beneficiary = Address::generate(&env);
+    let g1 = Address::generate(&env);
+    let g2 = Address::generate(&env);
+    let g3 = Address::generate(&env);
+
+    let will_id = client.create_will(
+        &owner,
+        &vec![&env, (token, 1_000_000_i128)],
+        &vec![
+            &env,
+            Beneficiary {
+                address: beneficiary,
+                allocation: Allocation::Percentage(10_000),
+            },
+        ],
+        &90,
+        &7,
+        &vec![
+            &env,
+            Guardian {
+                address: g1.clone(),
+                weight: 1,
+                consent: GuardianConsent::Pending,
+            },
+            Guardian {
+                address: g2.clone(),
+                weight: 1,
+                consent: GuardianConsent::Pending,
+            },
+            Guardian {
+                address: g3.clone(),
+                weight: 1,
+                consent: GuardianConsent::Pending,
+            },
+        ],
+        &4, // high threshold so none of the 3 votes triggers release yet
+        &None,
+        &0,
+    );
+    client.confirm_will(&will_id, &owner);
+    client.accept_guardian_role(&will_id, &g1);
+    client.accept_guardian_role(&will_id, &g2);
+    client.accept_guardian_role(&will_id, &g3);
+
+    // Advance past guardian cooldown (7 days).
+    env.ledger()
+        .set_timestamp(env.ledger().timestamp() + 8 * 86_400);
+
+    let cases = [
+        (g1.clone(), GuardianVoteReason::Deceased),
+        (g2.clone(), GuardianVoteReason::Incapacitated),
+        (g3.clone(), GuardianVoteReason::Unreachable),
+    ];
+
+    for (guardian, expected_reason) in cases.iter() {
+        client.guardian_trigger(&will_id, guardian, expected_reason);
+
+        // Event-only consumer: find the gvote event for this guardian.
+        let all_events = env.events().all();
+        let gvote_event = all_events
+            .events()
+            .iter()
+            .find(|event| {
+                ev::topic_symbol(&env, event) == Some(symbol_short!("gvote"))
+                    && ev::topic_u64(event, 1) == Some(will_id)
+                    && ev::data_vec(event)
+                        .and_then(|d| ev::address_from(&d[0], &env))
+                        .as_ref()
+                        == Some(guardian)
+            })
+            .expect("gvote event must be emitted for guardian");
+
+        let data = ev::data_vec(gvote_event).expect("gvote data tuple");
+        assert_eq!(data.len(), 4);
+        let emitted_reason = decode_vote_reason(&env, &data[3]);
+        assert_eq!(emitted_reason, *expected_reason);
+
+        // Verify emitted reason matches stored vote status.
+        let stored_status = client
+            .get_guardian_vote_status(&will_id, guardian)
+            .expect("stored vote must exist");
+        assert_eq!(emitted_reason, stored_status.reason);
+    }
+}
+
+#[test]
+fn test_repair_protocol_stats_emits_receipt_with_changed_tokens() {
+    let (env, owner, contract_id, client) = setup_test_env();
+
+    let token_a = env
+        .register_stellar_asset_contract_v2(owner.clone())
+        .address();
+    let token_b = env
+        .register_stellar_asset_contract_v2(owner.clone())
+        .address();
+    let stale_token = Address::generate(&env);
+
+    StellarAssetClient::new(&env, &token_a).mint(&owner, &500_000_i128);
+    StellarAssetClient::new(&env, &token_b).mint(&owner, &250_000_i128);
+
+    let beneficiary = Address::generate(&env);
+    client.create_will(
+        &owner,
+        &vec![
+            &env,
+            (token_a.clone(), 500_000_i128),
+            (token_b.clone(), 250_000_i128),
+        ],
+        &vec![
+            &env,
+            Beneficiary {
+                address: beneficiary,
+                allocation: Allocation::Percentage(10_000),
+            },
+        ],
+        &90,
+        &7,
+        &vec![&env],
+        &0,
+        &None,
+        &0,
+    );
+
+    // Inject drift: wrong active_will_count (5 instead of 1), wrong token_a total,
+    // and an extra stale token entry that should be dropped. token_b remains accurate.
+    env.as_contract(&contract_id, || {
+        let drifted = crate::types::ProtocolStats {
+            active_will_count: 5,
+            total_locked_by_token: vec![
+                &env,
+                TokenLockedBalance {
+                    token: token_a.clone(),
+                    total_locked: 100_000,
+                },
+                TokenLockedBalance {
+                    token: token_b.clone(),
+                    total_locked: 250_000,
+                },
+                TokenLockedBalance {
+                    token: stale_token.clone(),
+                    total_locked: 9_999,
+                },
+            ],
+        };
+        storage::save_protocol_stats(&env, &drifted);
+    });
+
+    let actor = Address::generate(&env);
+    let repaired = client.repair_protocol_stats(&actor);
+    assert_eq!(repaired.active_will_count, 1);
+    assert_eq!(repaired.total_locked_by_token.len(), 2);
+
+    let receipt = find_event_by_topic(&env, symbol_short!("statsrep"), None)
+        .expect("statsrep receipt event must be emitted");
+    let data = ev::data_vec(&receipt).expect("statsrep data tuple");
+    assert_eq!(data.len(), 6);
+    assert_eq!(ev::address_from(&data[0], &env), Some(actor));
+    assert_eq!(ev::u64_from(&data[1]), Some(5)); // before_active_wills
+    assert_eq!(ev::u64_from(&data[2]), Some(1)); // after_active_wills
+    assert_eq!(ev::u32_from(&data[3]), Some(3)); // before_token_count
+    assert_eq!(ev::u32_from(&data[4]), Some(2)); // after_token_count
+    assert_eq!(ev::u32_from(&data[5]), Some(2)); // changed_token_count (token_a + stale_token)
+}
+
+#[test]
+fn test_cross_network_event_replay_deduplication() {
+    extern crate std;
+    use std::collections::BTreeSet;
+    use std::format;
+    use std::string::String;
+    use std::vec::Vec as StdVec;
+
+    fn checkpoint_key(
+        network: &str,
+        contract_id: &str,
+        ledger: u32,
+        tx_index: u32,
+        event_index: u32,
+    ) -> String {
+        format!("{network}:{contract_id}:{ledger}:{tx_index}:{event_index}")
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut processed: StdVec<(String, u64)> = StdVec::new();
+
+    let stream = [
+        // will_id = 1 on testnet
+        ("testnet", "CAAA...1", 1000u32, 0u32, 0u32, 1u64),
+        // Exact replay of the same testnet event (must be deduplicated)
+        ("testnet", "CAAA...1", 1000u32, 0u32, 0u32, 1u64),
+        // will_id = 1 on pubnet (same will_id, different network/contract -> must NOT collide)
+        ("pubnet", "CBBB...2", 1000u32, 0u32, 0u32, 1u64),
+        // Next event in same tx on pubnet (different event_index -> must NOT collide)
+        ("pubnet", "CBBB...2", 1000u32, 0u32, 1u32, 1u64),
+    ];
+
+    for (network, contract_id, ledger, tx_idx, ev_idx, will_id) in stream {
+        let key = checkpoint_key(network, contract_id, ledger, tx_idx, ev_idx);
+        if seen.insert(key.clone()) {
+            processed.push((key, will_id));
+        }
+    }
+
+    assert_eq!(processed.len(), 3);
+    assert_eq!(processed[0].0, "testnet:CAAA...1:1000:0:0");
+    assert_eq!(processed[1].0, "pubnet:CBBB...2:1000:0:0");
+    assert_eq!(processed[2].0, "pubnet:CBBB...2:1000:0:1");
 }

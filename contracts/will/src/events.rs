@@ -6,10 +6,39 @@
 //! consent transitions: [`guardian_accepted_role`] and
 //! [`guardian_rejected_role`] report when a named guardian becomes eligible to
 //! vote in `guardian_trigger`, or loses that eligibility.
+//!
+//! # Cross-network event replay identity
+//!
+//! `will_id` values are sequential counters local to a single contract
+//! deployment (`1, 2, 3, ...`). When an off-chain indexer ingests streams from
+//! multiple networks (for example `testnet` and `pubnet`) or multiple
+//! contract deployments, `(topic, will_id)` alone will collide across
+//! deployments.
+//!
+//! Indexers must key replay checkpoints and deduplication records on a
+//! globally unique tuple combining the **network**, **contract address**, and
+//! **event position**:
+//!
+//! ```text
+//! <network>:<contract_id>:<ledger_sequence>:<tx_index>:<event_index>
+//! ```
+//!
+//! For example:
+//!
+//! ```text
+//! testnet:CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC:1234567:0:2
+//! ```
+//!
+//! Keying checkpoints on `(network, contract_id, ledger_sequence, tx_index, event_index)`
+//! ensures that:
+//! - Events for `will_id = 1` on `testnet` never overwrite or collide with
+//!   `will_id = 1` on `pubnet` or a redeployed contract.
+//! - Replaying the same ledger range after a restart is idempotent because
+//!   identical event positions map to the same checkpoint key.
 
 use soroban_sdk::{symbol_short, Address, Bytes, Env, Symbol, Vec};
 
-use crate::types::{Beneficiary, Guardian};
+use crate::types::{Beneficiary, Guardian, GuardianVoteReason};
 
 /// Published when a new will is created.
 ///
@@ -176,10 +205,21 @@ pub fn top_up(
 }
 
 /// Published each time a guardian votes to trigger an early release.
-pub fn guardian_voted(env: &Env, will_id: u64, guardian: &Address, weight: u32, total_weight: u32) {
+///
+/// Data: `(guardian, weight, total_weight, reason)` where `reason` is the
+/// [`GuardianVoteReason`] recorded on-chain for this vote so event-only
+/// consumers can distinguish trigger reasons without querying storage.
+pub fn guardian_voted(
+    env: &Env,
+    will_id: u64,
+    guardian: &Address,
+    weight: u32,
+    total_weight: u32,
+    reason: GuardianVoteReason,
+) {
     env.events().publish(
         (symbol_short!("gvote"), will_id),
-        (guardian.clone(), weight, total_weight),
+        (guardian.clone(), weight, total_weight, reason),
     );
 }
 
@@ -579,5 +619,36 @@ pub fn will_keepalive(env: &Env, will_id: u64, timestamp: u64, remaining_unclaim
     env.events().publish(
         (symbol_short!("keepalive"), will_id),
         (timestamp, remaining_unclaimed_bps),
+    );
+}
+
+/// Published when `repair_protocol_stats` overwrites stored protocol statistics
+/// with a fresh recomputation from on-chain will state.
+///
+/// Topics: `("statsrep", caller)`.
+/// Data: `(caller, before_active_wills, after_active_wills, before_token_count, after_token_count, changed_token_count)`.
+///
+/// The payload is fixed-size and bounded regardless of how many distinct
+/// tokens exist in the protocol, giving clients an observable repair receipt
+/// distinct from ordinary incremental accounting.
+pub fn protocol_stats_repaired(
+    env: &Env,
+    caller: &Address,
+    before_active_wills: u64,
+    after_active_wills: u64,
+    before_token_count: u32,
+    after_token_count: u32,
+    changed_token_count: u32,
+) {
+    env.events().publish(
+        (symbol_short!("statsrep"), caller.clone()),
+        (
+            caller.clone(),
+            before_active_wills,
+            after_active_wills,
+            before_token_count,
+            after_token_count,
+            changed_token_count,
+        ),
     );
 }

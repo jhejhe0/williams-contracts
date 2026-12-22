@@ -408,6 +408,34 @@ pub fn save_protocol_stats(env: &Env, stats: &ProtocolStats) {
         .set(&DataKey::LockedTotalsRebuilt, &true);
 }
 
+/// Counts distinct tokens whose non-zero locked total differs between `before`
+/// and `after`, including tokens added or dropped by a repair.
+pub fn count_changed_token_totals(before: &ProtocolStats, after: &ProtocolStats) -> u32 {
+    let mut changed: u32 = 0;
+    for b in before.total_locked_by_token.iter() {
+        let after_total = after
+            .total_locked_by_token
+            .iter()
+            .find(|a| a.token == b.token)
+            .map(|a| a.total_locked)
+            .unwrap_or(0);
+        if b.total_locked != after_total {
+            changed += 1;
+        }
+    }
+    for a in after.total_locked_by_token.iter() {
+        if !before
+            .total_locked_by_token
+            .iter()
+            .any(|b| b.token == a.token)
+            && a.total_locked != 0
+        {
+            changed += 1;
+        }
+    }
+    changed
+}
+
 /// Increments the active-will counter by one.
 pub fn increment_active_will_count(env: &Env) {
     let count = get_active_will_count(env);

@@ -34,7 +34,7 @@ data, in order.
 | `topup` | `top_up` | `(owner: Address, token: Address, amount: i128, new_balance: i128)` |
 | `delegset` | `set_delegate` | `(owner: Address, delegate: Address)` |
 | `delegclr` | `set_delegate` (clearing) | `owner: Address` |
-| `gvote` | `guardian_trigger` | `(guardian: Address, weight: u32, total_weight: u32)` |
+| `gvote` | `guardian_trigger`, `guardian_cancel_pending_will` | `(guardian: Address, weight: u32, total_weight: u32, reason: GuardianVoteReason)` |
 | `gcvote` | `guardian_cancel_trigger` | `(guardian: Address, weight: u32, total_weight: u32)` |
 | `gcancel` | `guardian_cancel_trigger` (on quorum) | `(guardian: Address, next_deadline: u64)` |
 | `merged` | `merge_wills` (topic is the surviving id) | `(owner: Address, consumed_will_id: u64, new_balance: i128, beneficiaries: Vec<Beneficiary>)` |
@@ -48,6 +48,7 @@ data, in order.
 | `payretry` | `retry_failed_payout` | `(token: Address, recipient: Address, amount: i128)` |
 | `payredir` | `redirect_failed_payout` | `(token: Address, old_recipient: Address, new_recipient: Address, amount: i128)` |
 | `keepalive` | `keepalive_claim_reserve` | `(caller: Address, new_ttl: u32)` |
+| `statsrep` | `repair_protocol_stats` (second topic is `caller`) | `(caller: Address, before_active_wills: u64, after_active_wills: u64, before_token_count: u32, after_token_count: u32, changed_token_count: u32)` |
 
 The `batchchk` event lists only wills updated by the batch, in input order. No summary is emitted when every will is skipped.
 
@@ -125,6 +126,15 @@ Most events use `(symbol, will_id)` as their two topics. The following use a dif
 | `batchchk` | `owner: Address` |
 | `batch` | `owner: Address` |
 | `portmig` | `old_owner: Address` |
+| `statsrep` | `caller: Address` |
+
+## Cross-network event replay identity
+
+`will_id` values are sequential counters local to a single contract deployment.
+Indexers combining streams across networks (for example `testnet` and `pubnet`)
+or across redeployments must key replay checkpoints and deduplication records on
+`<network>:<contract_id>:<ledger_sequence>:<tx_index>:<event_index>` (e.g.
+`testnet:CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC:1234567:0:2`).
 
 ## Compatibility changelog
 

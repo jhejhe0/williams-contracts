@@ -103,7 +103,9 @@ declare -A ANCHOR_CACHE=()
 collect_anchors() {
   local file="$1"
   local -A seen=()
-  local line heading slug count
+  local line heading slug count stripped
+
+  stripped=$(strip_fenced_blocks "$file")
 
   # Heading anchors.
   while IFS= read -r line; do
@@ -122,12 +124,12 @@ collect_anchors() {
         printf '%s\n' "$slug"
       fi
     fi
-  done < "$file"
+  done <<< "$stripped"
 
   # Explicit HTML anchors: <a name="..."> and id="...".
-  grep -oE '<a[[:space:]]+name="[^"]+"' "$file" 2>/dev/null \
+  grep -oE '<a[[:space:]]+name="[^"]+"' <<< "$stripped" 2>/dev/null \
     | sed -E 's/.*name="([^"]+)"/\1/' || true
-  grep -oE 'id="[^"]+"' "$file" 2>/dev/null \
+  grep -oE 'id="[^"]+"' <<< "$stripped" 2>/dev/null \
     | sed -E 's/id="([^"]+)"/\1/' || true
 }
 
@@ -191,7 +193,7 @@ extract_links() {
     }
   ' "$file" 2>/dev/null || true
   # Reference-style definitions: [id]: target
-  grep -oE '^[[:space:]]*\[[^]]+\]:[[:space:]]+[^[:space:]]+' "$file" 2>/dev/null \
+  grep -oE '^[[:space:]]*\[[^]]+\]:[[:space:]]+[^[:space:]]+' <<< "$stripped" 2>/dev/null \
     | sed -E 's/^[[:space:]]*\[[^]]+\]:[[:space:]]+//' || true
 }
 
@@ -250,7 +252,7 @@ check_file() {
     if [[ -n "$fragment" ]]; then
       # Only check anchors in Markdown files.
       if [[ "$resolved" == *.md ]]; then
-        local decoded_fragment
+        local decoded_fragment anchors
         decoded_fragment=$(url_decode "$fragment")
         if ! get_anchors "$resolved" | grep -qxF "$decoded_fragment"; then
           if is_exempt "$target"; then

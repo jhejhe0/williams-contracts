@@ -1381,7 +1381,14 @@ impl WillContract {
         will.guardian_votes = live_votes;
         storage::save_will(&env, &will);
 
-        events::guardian_voted(&env, will_id, &guardian, weight, will.guardian_vote_weight);
+        events::guardian_voted(
+            &env,
+            will_id,
+            &guardian,
+            weight,
+            will.guardian_vote_weight,
+            GuardianVoteReason::Other,
+        );
 
         if will.guardian_vote_weight >= will.guardian_threshold {
             // Quorum reached: cancel the will and refund the owner.
@@ -3426,6 +3433,7 @@ impl WillContract {
     /// Tokens whose recomputed total is zero are dropped from the stored list.
     pub fn repair_protocol_stats(env: Env, caller: Address) -> ProtocolStats {
         caller.require_auth();
+        let before = storage::get_protocol_stats(&env);
         let computed = storage::recompute_protocol_stats(&env);
         let mut total_locked_by_token = Vec::new(&env);
         for entry in computed.total_locked_by_token.iter() {
@@ -3437,7 +3445,17 @@ impl WillContract {
             active_will_count: computed.active_will_count,
             total_locked_by_token,
         };
+        let changed_token_count = storage::count_changed_token_totals(&before, &repaired);
         storage::save_protocol_stats(&env, &repaired);
+        events::protocol_stats_repaired(
+            &env,
+            &caller,
+            before.active_will_count,
+            repaired.active_will_count,
+            before.total_locked_by_token.len(),
+            repaired.total_locked_by_token.len(),
+            changed_token_count,
+        );
         repaired
     }
 
@@ -4064,7 +4082,14 @@ impl WillContract {
         will.guardian_votes = live_votes;
         storage::save_will(&env, &will);
 
-        events::guardian_voted(&env, will_id, &guardian, weight, will.guardian_vote_weight);
+        events::guardian_voted(
+            &env,
+            will_id,
+            &guardian,
+            weight,
+            will.guardian_vote_weight,
+            reason,
+        );
 
         if will.guardian_vote_weight >= will.guardian_threshold
             && guardian_vote_freshness::live_guardian_vote_weight(&env, will_id, &will, now)
